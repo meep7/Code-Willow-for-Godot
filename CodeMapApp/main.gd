@@ -9,6 +9,7 @@ var data := {"planes": {}, "arrows": {}, "plane": "", "root": ""}
 var selected := ""
 const XRay := preload("res://xray.gd")
 const Flags := preload("res://flags_view.gd")
+const Graph := preload("res://graph_view.gd")
 const BEFORE := "user://before.json"
 var before := {}
 var xray: Control
@@ -19,6 +20,9 @@ var status: Label
 var board: HBoxContainer
 var details: RichTextLabel
 var flags_view: Control
+var graph_view: Control
+var code_box: HSplitContainer
+var view_button: CheckButton
 var overhead: Label
 
 func _ready() -> void:
@@ -42,10 +46,9 @@ func _ready() -> void:
 		_show_log())
 	bar.add_child(log_button)
 	var view := CheckButton.new()
+	view_button = view
 	view.text = "X-ray"
-	view.toggled.connect(func(on):
-		xray_scroll.visible = on
-		board_scroll.visible = not on)
+	view.toggled.connect(func(_on): _code_box())
 	bar.add_child(view)
 	var keep := Button.new()
 	keep.text = "Save as Before"
@@ -63,11 +66,20 @@ func _ready() -> void:
 	flags_button.tooltip_text = "Rollback risks and code worth cleaning up, ranked (scans the game's .gd files)"
 	flags_button.toggled.connect(func(on):
 		flags_view.visible = on
-		board_scroll.visible = not on and not view.button_pressed
-		xray_scroll.visible = not on and view.button_pressed
+		_code_box()
 		if on:
 			flags_view.opened(str(data.get("root", ""))))
 	bar.add_child(flags_button)
+	var graph_button := CheckButton.new()
+	graph_button.text = "Call graph"
+	graph_button.tooltip_text = "Who calls a function and what it calls; click a flag or a box to move around"
+	graph_button.toggled.connect(func(on):
+		graph_view.visible = on
+		_code_box()
+		if on:
+			flags_view.opened(str(data.get("root", "")))
+			graph_view.set_report(flags_view.report))
+	bar.add_child(graph_button)
 	status = Label.new()
 	bar.add_child(status)
 	overhead = Label.new()
@@ -94,18 +106,43 @@ func _ready() -> void:
 	details = RichTextLabel.new()
 	details.selection_enabled = true
 	split.add_child(details)
+	code_box = HSplitContainer.new()
+	code_box.visible = false
+	code_box.custom_minimum_size.y = 300
+	split.add_child(code_box)
+	split.move_child(code_box, 2)
 	flags_view = Flags.new()
 	flags_view.visible = false
-	flags_view.custom_minimum_size.y = 300
+	flags_view.size_flags_horizontal = SIZE_EXPAND_FILL
 	flags_view.show_text = func(t: String): details.text = t
-	split.add_child(flags_view)
-	split.move_child(flags_view, 2)
+	code_box.add_child(flags_view)
+	graph_view = Graph.new()
+	graph_view.visible = false
+	graph_view.size_flags_horizontal = SIZE_EXPAND_FILL
+	graph_view.size_flags_stretch_ratio = 2.0
+	graph_view.show_text = func(t: String): details.text = t
+	code_box.add_child(graph_view)
+	flags_view.scanned.connect(func(r: Dictionary):
+		if graph_view.visible:
+			graph_view.set_report(r))
+	flags_view.show_func = func(fid: String):
+		if graph_view.visible:
+			graph_view.focus(fid)
 	if FileAccess.file_exists(BEFORE):
 		var saved = JSON.parse_string(FileAccess.get_file_as_string(BEFORE))
 		if saved is Dictionary:
 			before = saved
 	var err := server.listen(PORT, "127.0.0.1")
 	status.text = "Waiting for the game..." if err == OK else "Port %d is busy. Is the app already open?" % PORT
+
+# The flags list and the call graph share one row under the board; the board hides while either is open.
+func _code_box() -> void:
+	var on: bool = flags_view.visible or graph_view.visible
+	code_box.visible = on
+	code_box.custom_minimum_size.y = 560 if graph_view.visible else 300  # the graph needs room to spread out
+	board_scroll.visible = not on and not view_button.button_pressed
+	xray_scroll.visible = not on and view_button.button_pressed
+
 
 func _send(c: String) -> void:
 	if peer and peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
@@ -278,7 +315,7 @@ func _show_log() -> void:
 	details.text = t
 
 func _show_details() -> void:
-	if flags_view.visible:  # the flags panel owns the details pane while it is open
+	if flags_view.visible or graph_view.visible:  # the code panels own the details pane while open
 		return
 	if not data.arrows.has(selected):
 		_show_log()

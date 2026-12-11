@@ -7,7 +7,7 @@ Needs Godot 4.5 or newer (tested on 4.7.2). Script-error capture uses Godot's `L
 
 | Part | What it does | Where |
 |---|---|---|
-| App | Live map of the game's screens, buttons and frame times; X-ray; Before/after; **Code flags** panel; recorder cost; script errors | `CodeMapApp/` (open and run in Godot) |
+| App | Live map of the game's screens, buttons and frame times; X-ray; Before/after; **Code flags** panel; **Call graph**; recorder cost; script errors | `CodeMapApp/` (open and run in Godot) |
 | Scan | Reads every `.gd` file and ranks rollback risks and code worth cleaning up | `CodeMapApp/cli/willow_scan.gd` |
 | Bench | Records matches and replays them to prove a change didn't alter behaviour, break determinism or rollback, or slow the sim; hunts for crashes | `CodeMapApp/cli/willow_bench.gd` |
 
@@ -32,6 +32,19 @@ Silence a flag you've checked with `#@ok KIND` (for example `#@ok constdata`) on
 Change the entry point with `--root Class.method` and the sim folder with `--sim-dir`.
 
 The app's **Code flags** button runs the same scan on the folder the game reports (or one you choose) and keeps a baseline for comparing.
+
+### Call graph
+
+The app's **Call graph** button shows which functions call which, using the same scan. It opens on the sim's step function.
+
+- The function you're looking at sits in the middle, with the functions that call it on the left and the functions it calls on the right.
+- Click any box to move to that function. **Back** returns to the last one, **Sim step** goes home, and the search box finds a function by name.
+- Box colours: red runs every sim tick, amber every frame, grey other. A coloured outline and a number in brackets mean the function has flags.
+- Hover a box to see its file and line, how complex it is, the line where the call happens and its flags.
+- The pane below shows how the sim reaches the function (for example `step > _step_fighter`), its flags and its code.
+- Click a flag in **Code flags** while the graph is open and the graph moves to that flag's function.
+
+The scan saves the graph in its report, so the command-line scan writes it too.
 
 ## Bench
 

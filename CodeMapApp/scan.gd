@@ -148,10 +148,11 @@ func scan(project_dir: String, options: Dictionary = {}) -> Dictionary:
 	_flag_duplicates()
 	_flag_cycles()
 	_rank()
+	var graph := _graph(frame_roots)
 	stats = {"files": files.size(), "functions": funcs.size(), "sim_functions": funcs.values().filter(func(f): return f.sim).size(),
 		"per_tick_functions": hot.size(), "flags": flags.size(), "ms": Time.get_ticks_msec() - t0}
 	return {"willow_scan": VERSION, "project": root_dir, "created": Time.get_datetime_string_from_system(false, true),
-		"roots": cfg.roots, "stats": stats, "flags": flags}
+		"roots": cfg.roots, "stats": stats, "flags": flags, "graph": graph}
 
 
 # --- reading -----------------------------------------------------------------
@@ -332,12 +333,12 @@ func _resolve_calls() -> void:
 					tfile = f.file
 				if tfile != "":
 					var tid: String = by_name_in_file.get("%s:%s" % [tfile, meth], "")
-					if tid != "":
-						f.calls[tid] = true
+					if tid != "" and not f.calls.has(tid):
+						f.calls[tid] = k + 1  # first line that calls it
 			for m in _re.bcall.search_all(c):
 				var tid2: String = by_name_in_file.get("%s:%s" % [f.file, m.get_string(1)], "")
-				if tid2 != "" and tid2 != fid:
-					f.calls[tid2] = true
+				if tid2 != "" and tid2 != fid and not f.calls.has(tid2):
+					f.calls[tid2] = k + 1
 	for fid in funcs:
 		for tid in funcs[fid].calls:
 			funcs[tid].callers[fid] = true
@@ -398,7 +399,7 @@ func _add(kind: String, sev: int, f: Dictionary, file: String, line: int, end: i
 	flags.append({
 		"id": "%s|%s|%s|%s" % [kind, file, f.get("name", ""), key if key != "" else detail],
 		"kind": kind, "group": info.group, "title": info.title, "severity": sev,
-		"file": file, "line": line, "end": end, "func": f.get("name", ""),
+		"file": file, "line": line, "end": end, "func": f.get("name", ""), "fid": f.get("id", ""),
 		"heat": int(f.get("heat", 1)), "callers": f.get("callers", {}).size(),
 		"detail": detail, "reason": reason, "fix": info.fix, "risk": info.risk,
 	})
@@ -781,6 +782,31 @@ func _flag_cycles() -> void:
 		var fake := {"name": f.name, "heat": maxi(f.heat, g.heat), "callers": {}}
 		_add("cycle", 1, fake, a, f.line, f.line, b,
 			"%s calls %s (%s), and %s calls back into %s (%s)." % [a, b, funcs[edges[e][1]].name, b, a, funcs[edges[b + ">" + a][1]].name], b)
+
+
+# The call graph the app draws: every function with its place and heat, and who calls whom from which line.
+# Short keys keep scan_last.json small. root_ids are the per-tick entry points, frame_ids the per-frame ones.
+func _graph(frame_roots: Array) -> Dictionary:
+	var nodes := {}
+	var edges := {}
+	for fid in funcs:
+		var f: Dictionary = funcs[fid]
+		nodes[fid] = {"f": f.file, "n": f.name, "l": f.line, "e": f.end, "h": f.heat, "cc": int(f.get("complexity", 1))}
+		if not f.calls.is_empty():
+			edges[fid] = f.calls.duplicate()
+	var root_ids: Array = []
+	for r in cfg.roots:
+		var s := str(r)
+		var file := ""
+		var meth := s.get_slice(".", 1)
+		if ":" in s:
+			file = s.get_slice(":", 0)
+			meth = s.get_slice(":", 1)
+		elif by_class.has(s.get_slice(".", 0)):
+			file = by_class[s.get_slice(".", 0)]
+		if funcs.has("%s:%s" % [file, meth]):
+			root_ids.append("%s:%s" % [file, meth])
+	return {"nodes": nodes, "edges": edges, "root_ids": root_ids, "frame_ids": frame_roots}
 
 
 # Ranking: severity x heat (every tick > every frame > other) x dependents. Determinism risks first on ties.

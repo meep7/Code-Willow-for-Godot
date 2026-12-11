@@ -7,7 +7,10 @@ const LAST := "user://scan_last.json"
 const BASELINE := "user://scan_baseline.json"
 const HEAT := ["", "other", "every frame", "every sim tick"]
 
+signal scanned(report: Dictionary)
+
 var show_text: Callable  # set by main.gd: shows a flag's details in the shared details pane
+var show_func: Callable  # set by main.gd: puts the flagged function in the middle of the call graph
 var scanner := Scan.new()
 var report := {}
 var shown: Array = []
@@ -91,6 +94,7 @@ func _scan() -> void:
 	if f:
 		f.store_string(JSON.stringify(report))
 	_fill()
+	scanned.emit(report)
 
 
 func _save_baseline() -> void:
@@ -136,5 +140,7 @@ func _pick(i: int) -> void:
 	t += "Why: %s\nFix: %s\nRollback risk: %s\n" % [fl.reason, fl.fix, fl.risk]
 	t += "Silence it (if it's fine): add  #@ok %s  at the end of the line or the func line.\n\n" % fl.kind
 	t += str(fl.get("excerpt", ""))
+	if show_func.is_valid() and str(fl.get("fid", "")) != "":
+		show_func.call(str(fl.fid))
 	if show_text.is_valid():
 		show_text.call(t)
