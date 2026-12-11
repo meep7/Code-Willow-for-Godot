@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Willow report viewer</title>
+<meta name="claude:search" content="A report viewer for Code Willow, a testing tool for Godot games. Open Willow's scan and bench JSON files to see which recordings pass, which crashes a hunt found, the ranked code flags, a function's callers, callees and the state it touches, and which moves the CPU never used. It works like a test dashboard with a call graph browser and search.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#07130d);--ink:light-dark(#0b0b10,#e8f3ec);--soft:light-dark(#5b5d66,#9fb5a8);--line:light-dark(#e2e4e8,#1d3328);--mist:light-dark(#eafaf2,#0d2419);--green:#00a862;--bad:light-dark(#c4161c,#ff6b6b);--warn:light-dark(#a15c00,#f0b44c);--card:light-dark(#f6f7f8,#0b1c14)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;line-height:1.05;margin:0}
+h1{font-size:clamp(30px,5vw,48px)}h2{font-size:24px;margin:28px 0 12px}h3{font-size:18px;margin:18px 0 8px}
+.band{padding-block:clamp(20px,3vw,40px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{padding-block:14px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+.top{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+.brand{font:700 18px "Space Grotesk",sans-serif;margin-right:auto}
+nav{display:flex;flex-wrap:wrap;gap:4px}
+nav a{color:var(--ink);text-decoration:none;padding:10px 14px;border-radius:8px;font-weight:600;min-height:44px;display:inline-flex;align-items:center}
+nav a[aria-current=page]{background:var(--ink);color:var(--bg)}
+input[type=search]{font:16px Inter,sans-serif;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);width:min(320px,100%);min-height:44px}
+button,.btn{font:600 15px Inter,sans-serif;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+select{font:16px Inter,sans-serif;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);min-height:44px}
+.hero{background:var(--green);color:#04150c}
+.hero .soft{color:#0a3b23}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:22px}
+.fig b{display:block;font:700 clamp(30px,4.5vw,44px)/1 "Space Grotesk",sans-serif}
+.fig span{font-size:14px}
+.soft{color:var(--soft);font-size:14px}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:16px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+.drop.on{border-color:var(--green);background:var(--mist)}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:14px;color:var(--soft);font-weight:600}
+.ok{color:var(--green);font-weight:600}.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn);font-weight:600}
+.list{list-style:none;padding:0;margin:0}
+.list li{border-bottom:1px solid var(--line);padding:12px 0}
+.row{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:baseline}
+code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:4px 10px;margin:3px 4px 3px 0;font-size:14px;background:var(--card);color:var(--ink);text-decoration:none;cursor:pointer;min-height:32px}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--line)}
+.h3 .dot,.dot.h3{background:var(--bad)}.h2 .dot,.dot.h2{background:var(--warn)}.h1 .dot,.dot.h1{background:var(--soft)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:24px}
+.bar{height:12px;background:var(--line);border-radius:6px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--green)}
+details{border-bottom:1px solid var(--line);padding:10px 0}
+summary{cursor:pointer;list-style:none;min-height:44px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center}
+summary::-webkit-details-marker{display:none}
+.tag{font-size:13px;border-radius:6px;padding:2px 8px;background:var(--mist);color:var(--ink)}
+.tag.new{background:var(--bad);color:#fff}.tag.worse{background:var(--warn);color:#000}.tag.better,.tag.fixed{background:var(--green);color:#04150c}
+.empty{padding:40px 0;max-width:640px}
+.scroll{overflow-x:auto}
+pre{overflow-x:auto;background:var(--card);padding:10px;border-radius:8px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--soft)}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap top">
+  <div class="brand">Willow report</div>
+  <nav id="nav"><a href="#today">Today</a><a href="#flags">Flags</a><a href="#function">Function</a><a href="#coverage">Coverage</a></nav>
+  <input type="search" id="q" placeholder="Search functions, state keys, flags" aria-label="Search functions, state keys and flags">
+</div></header>
+<main id="main"><div class="band"><div class="wrap"><p>Loading Willow's results…</p></div></div></main>
+<section class="band"><div class="wrap">
+  <div class="drop" id="drop">
+    <label class="btn" for="files">Open Willow files</label>
+    <input type="file" id="files" accept=".json,application/json" multiple hidden>
+    <span>or drop them here: <code>scan.json</code> from <code>willow_scan --json</code> and any bench file from <code>--json</code> (suite, hunt, data).</span>
+  </div>
+  <p class="soft" id="loaded"></p>
+  <p class="soft">Files are read in this browser and nothing is uploaded. The page shows only what the JSON files hold, never the game's code.</p>
+</div></section>
+<script>
+{
+const S={scan:null,bench:[],fid:null,key:null,flagGroup:'',flagText:'',sample:false};
+let G=null; // derived graph
+const $=s=>document.querySelector(s);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const HEAT={3:'every tick',2:'every frame',1:'other'};
+const plural=(n,w,ws)=>n+' '+(n===1?w:(ws||w+'s'));
+
+function addFile(obj,name){
+  if(obj&&obj.willow_scan){S.scan=obj;G=null;}
+  else if(obj&&obj.willow_bench){S.bench=S.bench.filter(b=>b._name!==name);obj._name=name;S.bench.push(obj);}
+  else return false;
+  return true;
+}
+function bench(){
+  const pick=f=>{for(let i=S.bench.length-1;i>=0;i--){const v=f(S.bench[i]);if(v)return [v,S.bench[i]];}return [null,null]};
+  const [recs,rb]=pick(b=>b.recordings&&b.recordings.length?b.recordings:null);
+  const [hunt,hb]=pick(b=>b.hunt&&b.hunt.played?b.hunt:null);
+  const [data]=pick(b=>b.data&&b.data.files?b.data:null);
+  const cov={};for(const b of S.bench)Object.assign(cov,b.coverage||{});
+  return {recs:recs||[],rb,hunt,hb,data,cov};
+}
+function graph(){
+  if(G||!S.scan)return G;
+  const n=S.scan.graph?.nodes||{},e=S.scan.graph?.edges||{};
+  const callers={},writers={},readers={};
+  for(const a in e)for(const b in e[a])(callers[b]=callers[b]||{})[a]=e[a][b];
+  for(const id in n){for(const k of n[id].w||[])(writers[k]=writers[k]||[]).push(id);for(const k of n[id].r||[])(readers[k]=readers[k]||[]).push(id);}
+  const flagsBy={};for(const f of S.scan.flags||[])if(f.fid)(flagsBy[f.fid]=flagsBy[f.fid]||[]).push(f);
+  G={n,e,callers,writers,readers,flagsBy};return G;
+}
+const fname=id=>{const g=graph();const x=g&&g.n[id];return x?x.n:id.split(':').pop()};
+const fchip=id=>{const g=graph();const x=g.n[id]||{};return `<a class="chip h${x.h||1}" href="#function" data-f="${esc(id)}" title="${esc(id)}"><i class="dot"></i>${esc(fname(id))}<span class="soft">${esc((x.f||'').split('/').pop())}</span></a>`};
+const kchip=k=>`<a class="chip" href="#search" data-k="${esc(k)}"><code>${esc(k)}</code></a>`;
+function chips(ids,max){max=max||40;const h=ids.slice(0,max).map(fchip).join('');return h+(ids.length>max?`<span class="soft"> and ${ids.length-max} more</span>`:'')}
+const byHeat=ids=>ids.sort((a,b)=>((G.n[b]||{}).h||0)-((G.n[a]||{}).h||0)||fname(a).localeCompare(fname(b)));
+
+function empty(what){return `<div class="band"><div class="wrap empty"><h1>${what}</h1><p>Open Willow's files below to see it here.</p></div></div>`}
+
+function viewToday(){
+  const B=bench();const sc=S.scan;
+  if(!B.recs.length&&!B.hunt&&!sc&&!B.data)return empty('No Willow results open yet');
+  const bad=B.recs.filter(r=>!r.verify?.ok||!r.check?.ok||(r.rollback&&!r.rollback.ok)||r.errors);
+  const crashes=B.hunt?B.hunt.crashes||[]:[];
+  const flags=sc?sc.flags||[]:[];
+  const nw=flags.filter(f=>f.change==='new'||f.change==='worse');
+  const fixed=sc?sc.fixed||[]:[];
+  const dp=B.data?B.data.problems||[]:[];
+  let title;
+  if(B.recs.length)title=bad.length?`${bad.length} of ${B.recs.length} recordings need a look`:`All ${B.recs.length} recordings pass`;
+  else if(B.hunt)title=crashes.length?`The hunt found ${plural(crashes.length,'crash','crashes')}`:'The hunt found no crashes';
+  else title=`${flags.length} code flags`;
+  const when=(B.rb||B.hb||S.bench[0]||sc||{}).created||'';
+  const game=(S.bench[0]||{}).game||(sc?.project||'').split('/').pop();
+  let h=`<div class="band hero"><div class="wrap"><p class="soft">${esc(game)}${when?' · '+esc(when):''}${S.sample?' · sample results from Willow\'s own run':''}</p><h1>${esc(title)}</h1><div class="figs">
+  ${B.recs.length?`<div class="fig"><b>${B.recs.length-bad.length}/${B.recs.length}</b><span>recordings clean</span></div>`:''}
+  ${B.hunt?`<div class="fig"><b>${crashes.length}</b><span>hunt crashes in ${B.hunt.played} matches</span></div>`:''}
+  ${sc?`<div class="fig"><b>${nw.length}</b><span>new or worse flags${fixed.length?`, ${fixed.length} fixed`:''}</span></div>`:''}
+  ${B.data?`<div class="fig"><b>${dp.reduce((a,p)=>a+p.count,0)}</b><span>data problems in ${B.data.files} files</span></div>`:''}
+  </div></div></div><div class="band"><div class="wrap">`;
+  if(B.recs.length){
+    h+=`<h2>Recordings</h2><p class="soft">Behaviour: replay matches the recording. Same twice: two replays agree. Rollback: rewinding and replaying agrees. Hashes: ${esc((B.rb||{}).hash||'game')}.</p><table class="stack"><thead><tr><th>Recording</th><th>Behaviour</th><th>Same twice</th><th>Rollback</th><th>Script errors</th></tr></thead><tbody>`;
+    const cell=(x,okt)=>!x?'<span class="soft">not run</span>':x.ok?`<span class="ok">${okt}</span>`:`<span class="bad">differs at tick ${esc(x.tick)}${x.keys?.length?' ('+esc(x.keys.slice(0,4).join(', '))+')':''}${x.checksum_missed?'; the game\'s checksum missed it':''}</span>`;
+    for(const r of [...B.recs].sort((a,b)=>(b.errors?1:0)-(a.errors?1:0)||a.recording.localeCompare(b.recording)))
+      h+=`<tr><td><code>${esc(r.recording)}</code></td><td>${cell(r.verify,'unchanged')}</td><td>${cell(r.check,'ok')}</td><td>${cell(r.rollback,'ok')}</td><td>${r.errors?`<details><summary class="bad">${r.errors.count}</summary>${(r.errors.kinds||[]).map(k=>`<p><code>${esc(k.error)}</code><br><span class="soft">first at tick ${esc(k.first_tick)}, ${esc(k.times)} times</span></p>`).join('')}</details>`:'<span class="ok">none</span>'}</td></tr>`;
+    h+='</tbody></table>';
+    if(B.recs.some(r=>r.verify&&!r.verify.ok))h+=`<p class="soft">A change in behaviour is expected after a fix that touches those moves. Check it with <code>at NAME --tick N</code>, then record the match again to make it the new reference.</p>`;
+  }
+  if(B.hunt){
+    h+=`<h2>Hunt</h2><p>${B.hunt.played} matches with the ${esc(B.hunt.driver)} driver, seeds ${esc(B.hunt.seeds)}, ${Number(B.hunt.ticks).toLocaleString()} ticks, ${B.hunt.stocks_taken} stocks taken.</p>`;
+    if(crashes.length)h+='<ul class="list">'+crashes.map(c=>`<li><div class="row"><b><code>${esc(c.recording)}</code></b><span class="bad">${esc(c.errors)} errors from tick ${esc(c.first_tick)}</span></div><p><code>${esc(c.first)}</code></p>${c.replay_errors===0?'<p class="soft">The errors came from the CPU code, so a plain replay won\'t raise them.</p>':''}<div class="row"><code>${esc(c.at)}</code><button data-copy="${esc(c.at)}">Copy</button></div></li>`).join('')+'</ul>';
+  }
+  if(sc&&(nw.length||fixed.length)){
+    h+='<h2>Flag changes since the baseline</h2><ul class="list">'+nw.map(f=>flagLine(f)).join('')+fixed.map(f=>`<li><div class="row"><span class="tag fixed">fixed</span><b>${esc(f.title||f.kind)}</b><a href="#function" data-f="${esc(f.fid)}">${esc(f.func||'')}</a><span class="soft">${esc(f.file)}:${esc(f.line)}</span></div></li>`).join('')+'</ul>';
+  }else if(sc)h+=`<h2>Flags</h2><p>${flags.length} flags, none new since the baseline. <a href="#flags">See them all</a>.</p>`;
+  if(B.data){
+    h+=`<h2>Data</h2>`+(dp.length?'<ul class="list">'+dp.map(p=>`<li><details><summary><b>${esc(p.problem)}</b><span class="warn">${p.count} places</span></summary><ul>${p.places.slice(0,60).map(x=>`<li><code>${esc(x)}</code></li>`).join('')}</ul>${p.places.length>60?`<p class="soft">and ${p.places.length-60} more</p>`:''}</details></li>`).join('')+'</ul>':`<p class="ok">${B.data.files} data files, no problems.</p>`);
+  }
+  return h+'</div></div>';
+}
+function flagLine(f){
+  return `<li><details><summary><span class="tag ${esc(f.change)}">${esc(f.change==='same'?'#'+f.rank:f.change)}</span><b>${esc(f.title)}</b><a href="#function" data-f="${esc(f.fid)}">${esc(f.func||f.detail)}</a><span class="soft">${esc(f.file)}:${esc(f.line)} · ${HEAT[f.heat]||''}</span></summary>
+  <p>${esc(f.reason)}</p>${f.risk?`<p><b>Risk:</b> ${esc(f.risk)}</p>`:''}${f.fix?`<p><b>Fix:</b> ${esc(f.fix)}</p>`:''}<p class="soft">Silence with <code>#@ok ${esc(f.kind)}</code> on the function's line. Group: ${esc(f.group)}.</p></details></li>`;
+}
+function viewFlags(){
+  if(!S.scan)return empty('No scan open yet');
+  const fl=S.scan.flags||[];const kinds=[...new Set(fl.map(f=>f.title))].sort();
+  const t=S.flagText.toLowerCase();
+  const show=fl.filter(f=>(!S.flagGroup||f.title===S.flagGroup)&&(!t||(f.reason+' '+f.func+' '+f.file).toLowerCase().includes(t)));
+  return `<div class="band"><div class="wrap"><h1>${fl.length} flags, ranked</h1><p class="soft">Ranked by severity, how often the code runs, and how many functions depend on it.</p>
+  <div class="row" style="margin:14px 0"><select id="fg" aria-label="Kind of flag"><option value="">All kinds</option>${kinds.map(k=>`<option ${k===S.flagGroup?'selected':''}>${esc(k)}</option>`).join('')}</select><input type="search" id="ft" placeholder="Filter by function, file or words" aria-label="Filter flags" value="${esc(S.flagText)}"><span class="soft">${show.length} shown</span></div>
+  <ul class="list">${show.slice(0,200).map(flagLine).join('')}</ul>${show.length>200?`<p class="soft">Showing the first 200. Filter to see the rest.</p>`:''}</div></div>`;
+}
+function bfs(start,next,depth){
+  const seen=new Set([start]);const levels=[];let cur=[start];
+  for(let d=0;d<depth&&cur.length;d++){const nx=[];for(const a of cur)for(const b of Object.keys(next[a]||{}))if(!seen.has(b)){seen.add(b);nx.push(b)}if(nx.length)levels.push(byHeat(nx));cur=nx;}
+  return levels;
+}
+function viewFunction(){
+  const g=graph();if(!g)return empty('No scan open yet');
+  let id=S.fid;
+  if(!id||!g.n[id]){id=(S.scan.graph.root_ids||[])[0]||Object.keys(g.n)[0];S.fid=id;}
+  const x=g.n[id];
+  const calls=byHeat(Object.keys(g.e[id]||{}));const by=byHeat(Object.keys(g.callers[id]||{}));
+  const next=bfs(id,g.e,4);const up=bfs(id,g.callers,3);
+  const w=x.w||[];const rd={};
+  for(const k of w)for(const r of g.readers[k]||[])if(r!==id)(rd[r]=rd[r]||[]).push(k);
+  const rdIds=byHeat(Object.keys(rd));
+  const fl=g.flagsBy[id]||[];
+  const total=a=>a.reduce((s,l)=>s+l.length,0);
+  return `<div class="band hero"><div class="wrap"><p class="soft">${esc(x.f)}:${x.l}–${x.e} · runs ${HEAT[x.h]||''} · complexity ${x.cc}</p><h1>${esc(x.n)}</h1>
+  <div class="figs"><div class="fig"><b>${by.length}</b><span>direct callers</span></div><div class="fig"><b>${calls.length}</b><span>direct calls</span></div><div class="fig"><b>${total(next)}</b><span>functions it can reach</span></div><div class="fig"><b>${total(up)+rdIds.length}</b><span>functions a change can break</span></div></div></div></div>
+  <div class="band"><div class="wrap">
+  <p class="soft"><i class="dot h3" style="display:inline-block"></i> every tick &nbsp; <i class="dot h2" style="display:inline-block"></i> every frame &nbsp; <i class="dot h1" style="display:inline-block"></i> other</p>
+  <div class="cols"><div><h2>Called by</h2>${by.length?chips(by,60):'<p class="soft">Nothing in the scanned code calls it, or it is called by name at run time.</p>'}</div>
+  <div><h2>Calls</h2>${calls.length?chips(calls,60):'<p class="soft">It calls no other scanned function.</p>'}</div></div>
+  ${fl.length?`<h2>Flags on it</h2><ul class="list">${fl.map(flagLine).join('')}</ul>`:''}
+  <div class="cols"><div><h2>What happens next</h2><p class="soft">Everything it calls, step by step.</p>${next.length?next.map((l,i)=>`<h3>Step ${i+1}: ${plural(l.length,'function')}</h3>${chips(l)}`).join(''):'<p class="soft">Nothing.</p>'}</div>
+  <div><h2>What breaks?</h2><p class="soft">Everything that calls it, and every function that reads a state key it writes.</p>
+  ${up.map((l,i)=>`<h3>${i===0?'Direct callers':'Callers '+(i+1)+' steps up'}: ${l.length}</h3>${chips(l)}`).join('')||'<p class="soft">No callers.</p>'}
+  ${w.length?`<h3>Writes ${plural(w.length,'state key')}</h3>${w.map(kchip).join('')}<h3>Read by ${plural(rdIds.length,'other function')}</h3><p class="soft">Keys are matched by name, so a common one like <code>x</code> also matches other objects' fields.</p>${rdIds.length?rdIds.slice(0,40).map(r=>fchip(r)+`<span class="soft">${esc(rd[r].slice(0,3).join(', '))}${rd[r].length>3?'…':''}</span> `).join(''):'<p class="soft">No other function reads them.</p>'}`:'<p class="soft">It writes no sim state.</p>'}
+  </div></div>
+  ${(x.r||[]).length?`<h2>Reads</h2>${x.r.map(kchip).join('')}`:''}
+  </div></div>`;
+}
+function viewCoverage(){
+  const c=bench().cov;const names=Object.keys(c);
+  if(!names.length)return empty('No coverage yet: open a hunt file');
+  names.sort((a,b)=>c[a].used/c[a].total-c[b].used/c[b].total);
+  const never=names.reduce((s,n)=>s+c[n].never.length,0);
+  return `<div class="band hero"><div class="wrap"><h1>${never} moves were never used</h1><p class="soft">Across ${plural(names.length,'character')} in the hunt. These are the moves no automated test touches.</p></div></div><div class="band"><div class="wrap"><ul class="list">
+  ${names.map(n=>{const v=c[n];return `<li><div class="row"><b>${esc(n)}</b><span class="soft">${v.used} of ${v.total} moves used</span></div><div class="bar" role="img" aria-label="${v.used} of ${v.total}"><i style="width:${(100*v.used/v.total).toFixed(1)}%"></i></div><p>${v.never.map(m=>`<span class="chip"><code>${esc(m)}</code></span>`).join('')}</p></li>`}).join('')}</ul></div></div>`;
+}
+function viewSearch(){
+  const g=graph();const q=$('#q').value.trim().toLowerCase();
+  let h='<div class="band"><div class="wrap">';
+  if(S.key&&g){
+    const k=S.key;h+=`<h1>State key <code>${esc(k)}</code></h1><div class="cols"><div><h2>Written by ${(g.writers[k]||[]).length}</h2>${chips(byHeat([...(g.writers[k]||[])]),80)}</div><div><h2>Read by ${(g.readers[k]||[]).length}</h2>${chips(byHeat([...(g.readers[k]||[])]),80)}</div></div><p class="soft">Matched by the last key of each chain (<code>p.${esc(k)}</code>, <code>d["${esc(k)}"]</code>), so another object's field with the same name counts too.</p>`;
+  }
+  if(!g)return h+'<p>Open a scan to search.</p></div></div>';
+  if(!q&&!S.key)return h+'<h1>Search</h1><p>Type a function, file, state key or words from a flag in the search box.</p></div></div>';
+  if(q){
+    const fs=Object.keys(g.n).filter(id=>id.toLowerCase().includes(q));
+    const ks=Object.keys(g.writers).filter(k=>k.toLowerCase().includes(q)).sort();
+    const fl=(S.scan.flags||[]).filter(f=>(f.title+' '+f.reason).toLowerCase().includes(q));
+    h+=`<h2>Functions (${fs.length})</h2>${fs.length?chips(byHeat(fs),60):'<p class="soft">None.</p>'}<h2>State keys (${ks.length})</h2>${ks.length?ks.slice(0,80).map(kchip).join(''):'<p class="soft">None.</p>'}<h2>Flags (${fl.length})</h2><ul class="list">${fl.slice(0,50).map(flagLine).join('')}</ul>`;
+  }
+  return h+'</div></div>';
+}
+const VIEWS={today:viewToday,flags:viewFlags,function:viewFunction,coverage:viewCoverage,search:viewSearch};
+function render(){
+  const v=(location.hash||'#today').slice(1);const view=VIEWS[v]?v:'today';
+  for(const a of document.querySelectorAll('#nav a'))if(a.getAttribute('href')==='#'+view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
+  try{$('#main').innerHTML=VIEWS[view]();}catch(e){$('#main').innerHTML=`<div class="band"><div class="wrap"><p class="bad">This file couldn't be shown: ${esc(e.message)}</p></div></div>`;}
+  const parts=[];if(S.scan)parts.push(`scan of ${S.scan.stats?.functions||'?'} functions (${esc(S.scan.created)})`);
+  for(const b of S.bench)parts.push(`bench ${esc(b.command)} (${esc(b.created)})`);
+  $('#loaded').innerHTML=parts.length?'Open: '+parts.join(' · '):'';
+}
+function go(view){if(location.hash==='#'+view)render();else location.hash=view;window.scrollTo(0,0)}
+addEventListener('hashchange',render);
+document.addEventListener('click',e=>{
+  const f=e.target.closest('[data-f]');if(f){e.preventDefault();S.fid=f.dataset.f;go('function');return}
+  const k=e.target.closest('[data-k]');if(k){e.preventDefault();S.key=k.dataset.k;go('search');return}
+  const c=e.target.closest('[data-copy]');if(c){navigator.clipboard?.writeText(c.dataset.copy).then(()=>{c.textContent='Copied'},()=>{c.textContent='Select and copy the line'})}
+});
+document.addEventListener('change',e=>{if(e.target.id==='fg'){S.flagGroup=e.target.value;render()}});
+document.addEventListener('input',e=>{
+  if(e.target.id==='ft'){S.flagText=e.target.value;const p=e.target.selectionStart;render();const t=$('#ft');t.focus();t.setSelectionRange(p,p)}
+  if(e.target.id==='q'){S.key=null;if(location.hash!=='#search')location.hash='search';else render();}
+});
+async function readFiles(list){
+  const bad=[];
+  for(const file of list){try{const o=JSON.parse(await file.text());if(!addFile(o,file.name))bad.push(file.name)}catch(e){bad.push(file.name)}}
+  S.sample=false;render();if(bad.length)$('#loaded').textContent+=` · Not Willow files: ${bad.join(', ')}`;
+}
+$('#files').addEventListener('change',e=>readFiles([...e.target.files]));
+const dz=$('#drop');
+dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('on')});
+dz.addEventListener('dragleave',()=>dz.classList.remove('on'));
+dz.addEventListener('drop',e=>{e.preventDefault();dz.classList.remove('on');readFiles([...e.dataTransfer.files])});
+// Results published beside this page, if any (the repo copy has none and opens empty).
+(async()=>{
+  for(const n of ['sample/scan.json','sample/suite.json','sample/hunt.json','sample/data.json']){
+    try{const r=await fetch(n);if(r.ok&&addFile(await r.json(),n))S.sample=true}catch(e){}
+  }
+  render();
+})();
+}
+</script>
+</body>
+</html>

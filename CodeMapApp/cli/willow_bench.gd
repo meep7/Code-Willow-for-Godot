@@ -347,6 +347,20 @@ func _play(setup: Dictionary, inputs: Array, share: Dictionary = {}, mode: Strin
 	return {"ctx": ctx, "hashes": hashes}
 
 
+## Check setups before playing any of them, so a misspelt name stops the run at once with a plain message.
+func _bad_setups(setups: Array) -> bool:
+	if not A.has_method("setup_problem"):
+		return false
+	var seen := {}
+	for m in setups:
+		var why: String = A.setup_problem(m)
+		if why != "" and not seen.has(why):
+			seen[why] = true
+			_out("- **Can't play this setup:** " + why)
+			failures += 1
+	return not seen.is_empty()
+
+
 func _record() -> void:
 	var setup: Dictionary = A.default_setup()
 	for k in ["p1", "p2", "stage"]:
@@ -358,6 +372,8 @@ func _record() -> void:
 	var seed_v := int(opts.get("seed", "1"))
 	var hold := int(opts.get("hold", "6"))  # ticks each random input is held, like a person would
 	var driver: String = opts.get("driver", "random")
+	if _bad_setups([setup]):
+		return
 	var mark: int = errlog.entries.size()
 	var res := _play_driven(setup, ticks, driver, seed_v, hold)
 	if res.is_empty():
@@ -397,6 +413,17 @@ func _hunt() -> void:
 	var kos := 0
 	var cover := {}
 	var crashes: Array = []
+	var all: Array = []
+	for p in p1s:
+		for q in p2s:
+			for st in stages:
+				var m := base.duplicate()
+				m.p1 = p
+				m.p2 = q
+				m.stage = st
+				all.append(m)
+	if _bad_setups(all):
+		return
 	var t0 := Time.get_ticks_msec()
 	for sd in range(lo, hi + 1):
 		var setup := base.duplicate()

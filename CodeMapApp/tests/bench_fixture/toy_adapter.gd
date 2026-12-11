@@ -20,6 +20,9 @@ func available() -> String:
 func default_setup() -> Dictionary:
 	return {"p1": "a", "p2": "b", "stage": "s", "stocks": 1}
 
+func setup_problem(m: Dictionary) -> String:
+	return "" if m.p2 in ["b", "c"] else "No character called '%s'." % m.p2
+
 func setup(_m: Dictionary, share: Dictionary = {}) -> Dictionary:
 	var data: Dictionary = share.data if share.has("data") else {}
 	return {"state": {"frame": 0, "x": [0, 0], "hidden": 0}, "data": data}

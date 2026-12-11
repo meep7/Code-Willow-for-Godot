@@ -10,6 +10,7 @@ Needs Godot 4.5 or newer (tested on 4.7.2). Script-error capture uses Godot's `L
 | App | Live map of the game's screens, buttons and frame times; X-ray; Before/after; **Code flags** panel; **Call graph**; recorder cost; script errors | `CodeMapApp/` (open and run in Godot) |
 | Scan | Reads every `.gd` file and ranks rollback risks and code worth cleaning up | `CodeMapApp/cli/willow_scan.gd` |
 | Bench | Records matches and replays them to prove a change didn't alter behaviour, break determinism or rollback, or slow the sim; hunts for crashes | `CodeMapApp/cli/willow_bench.gd` |
+| Report viewer | A web page that shows the scan's and the bench's JSON: suite results, hunt crashes, flags, a function's callers and callees, and move coverage | `viewer/index.html` (open in a browser) |
 
 ## Recorder (goes in the game)
 
@@ -61,7 +62,7 @@ The app's **Call graph** button shows which functions call which, using the same
 - The pane below shows how the sim reaches the function (for example `step > _step_fighter`), its flags and its code.
 - Click a flag in **Code flags** while the graph is open and the graph moves to that flag's function.
 
-The scan saves the graph in its report, so the command-line scan writes it too.
+The scan saves the graph in its report, so the command-line scan writes it too. Each sim function's entry also lists the state keys it writes (`w`), and every function's entry lists the sim state keys it reads (`r`), matched by the key's name. The report viewer uses them for "What breaks?".
 
 ## Bench
 
@@ -80,7 +81,7 @@ Recordings and timings go in the game's own `tests/willow/` folder, so you can c
   - `check`: plays each recording twice (fresh data, then data the first run already used) and compares tick by tick, so leftovers between matches show up.
   - `rollback`: every 5 ticks goes back 8, re-simulates with wrong guesses then the real inputs, and compares.
 - `bench --save before`, then after a change `bench --against before`: median time per tick over 7 runs. It only says faster or slower when the difference is bigger than the run-to-run noise; otherwise "inconclusive".
-- `hunt --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200`: plays many matches and keeps the ones that raised script errors as recordings, with the tick, the line and the calls that led there. It ends with a table of the moves each character never used, so you can see what the matches didn't test.
+- `hunt --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200`: plays many matches and keeps the ones that raised script errors as recordings, with the tick, the line and the calls that led there. It ends with a table of the moves each character never used, so you can see what the matches didn't test. Each seed picks the next pairing of the `--p1` and `--p2` lists and the next stage, so `--seeds 0-143` with 12 characters on both sides plays every pairing once. Every name is checked first: a misspelt character or stage stops the hunt with the list of real ones.
   - `--driver cpu` has the game's own CPU play both sides (`--driver mixed`: CPU against random keys). CPU matches reach what random keys rarely do: kills, form changes and the CPU's own code. They stop when the match ends, using the stage's stocks unless you give `--stocks`.
 - `record ... --driver cpu`: the same for a single recording.
   - A CPU-driven recording is replayed once without the CPU before it is saved, because replays never run the CPU. If the two differ, the bench says "the CPU driver changed the sim" (the CPU writes into data the sim reads, which is worth fixing) and keeps the replay's hashes, so `verify` doesn't report a change that isn't one.
@@ -97,6 +98,18 @@ Any script error raised during a bench run counts as a failure and is listed wit
 Recordings are never overwritten. Keep a small library covering every character and stage: one recording only proves the moves it happens to use.
 
 `bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions.
+
+## Report viewer
+
+`viewer/index.html` is one self-contained page. Open it in a browser and pick or drop the files: `scan.json` from `willow_scan.gd --json`, and any bench file from `--json` (a suite, a hunt, `data`). It reads them in the browser and uploads nothing, and it never reads the game's code, only what the files hold.
+
+- **Today:** each recording's behaviour, determinism, rollback and script errors; hunt crashes with the `at` command to copy; flags that are new, worse or fixed since the `--compare` baseline; data problems.
+- **Flags:** the ranked list with a filter by kind and words, each with why, risk and fix.
+- **Function:** callers and calls, "What happens next" (everything it calls, step by step) and "What breaks?" (everything that calls it, and every function that reads a state key it writes).
+- **Coverage:** the moves a hunt never used, per character.
+- **Search:** functions, state keys (with their writers and readers) and flags.
+
+If the page is published with a `sample/` folder beside it (`scan.json`, `suite.json`, `hunt.json`, `data.json`), it opens on those.
 
 ## Tests
 

@@ -39,6 +39,9 @@ check "data: finds a combo_next that names no move" "grep 'combo_next names a mo
 check "data: a form's combo_next can name the character's move" "! grep -q 'slam' '$OUT/f.txt'"
 check "data: finds a number the loader would cut" "grep -q 'speed = 1.5' '$OUT/f.txt'"
 
+run hunt --p2 b,zed --seeds 1-2 > "$OUT/h.txt"
+check "a hunt with a misspelt name stops before playing" "grep -q \"No character called 'zed'\" '$OUT/h.txt' && ! grep -q 'Hunted' '$OUT/h.txt'"
+
 mkdir -p "$OUT/g" && cp "$GAME"/*.gd "$GAME/project.godot" "$OUT/g/"
 "$G" --headless --path "$OUT/g" --script "$BENCH" -- record --ticks 50 --adapter res://toy_adapter.gd > /dev/null 2>&1
 check "records into the game's tests/willow by default, hidden from the editor" "[ -f '$OUT/g/tests/willow/recordings/a_vs_b_s_s1.json' ] && [ -f '$OUT/g/tests/willow/.gdignore' ]"

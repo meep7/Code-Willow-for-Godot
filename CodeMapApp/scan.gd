@@ -114,6 +114,7 @@ func _init() -> void:
 		"engine": "\\bget_node(?:_or_null)?\\s*\\(|(?<![\\w\"])\\$[A-Za-z_\"]|\\bemit_signal\\s*\\(|\\.emit\\s*\\(|(?<![\\w.])load\\s*\\(|\\bResourceLoader\\s*\\.|\\bget_tree\\s*\\(|\\.connect\\s*\\(|\\bqueue_free\\s*\\(|\\badd_child\\s*\\(|\\bFileAccess\\s*\\.|\\bprint(?:_debug|err|t|_rich)?\\s*\\(|\\bpush_(?:error|warning)\\s*\\(",
 		"order": "^\\s*for\\s+\\w+\\s+in\\s+.*\\.(?:keys|values)\\s*\\(\\s*\\)\\s*:",
 		"write": "(?<![\\w.$])([a-z_]\\w*)((?:\\.[A-Za-z_]\\w*|\\[[^\\]\\[]*\\])+)\\s*([-+*/%|&^]?=|<<=|>>=)(?!=)",
+		"read": "(?<![\\w.$])([a-z_]\\w*)((?:\\.[A-Za-z_]\\w*|\\[[^\\]\\[]*\\])+)",
 		"chain_part": "\\.([A-Za-z_]\\w*)|\\[\\s*\"(\\w+)\"\\s*\\]|\\[[^\\]]*\\]",
 		"outside": "\\b(?:state|sim_state)\\b(?:\\.\\w+|\\[[^\\]]+\\])+\\s*(?:[-+*/%|&^]?=)(?!=)",
 		"typed": "(?:\\bvar\\s+|[(,]\\s*)([A-Za-z_]\\w*)\\s*:\\s*([A-Z]\\w*(?:\\.[A-Z]\\w*)?)\\b",
@@ -987,6 +988,23 @@ func _graph(frame_roots: Array) -> Dictionary:
 		nodes[fid] = {"f": f.file, "n": f.qname, "l": f.line, "e": f.end, "h": f.heat, "cc": int(f.get("complexity", 1))}
 		if not f.calls.is_empty():
 			edges[fid] = f.calls.duplicate()
+	# State keys: "w" lists the keys a sim function writes, "r" the keys any function reads, out of the keys the sim
+	# writes. The report viewer's "What breaks?" uses them to find readers of what a function changes.
+	var written := {}
+	for fid in funcs:
+		if funcs[fid].sim:
+			var w := _keys_of(funcs[fid], true)
+			if not w.is_empty():
+				nodes[fid]["w"] = w
+				for key in w:
+					written[key] = true
+	for fid in funcs:
+		var r: Array = []
+		for key in _keys_of(funcs[fid], false):
+			if written.has(key):
+				r.append(key)
+		if not r.is_empty():
+			nodes[fid]["r"] = r
 	var root_ids: Array = []
 	for r in cfg.roots:
 		var s := str(r)
@@ -1000,6 +1018,43 @@ func _graph(frame_roots: Array) -> Dictionary:
 		if funcs.has("%s:%s" % [file, meth]):
 			root_ids.append("%s:%s" % [file, meth])
 	return {"nodes": nodes, "edges": edges, "root_ids": root_ids, "frame_ids": frame_roots}
+
+
+# The state keys a function writes (writes=true) or reads, by the last key of each chain (p.vx, s.players[i].hp, d["x"]).
+# A read is a chain that isn't the left side of a plain "=", ending before a method call (p.moves.has(m) reads moves).
+func _keys_of(f: Dictionary, writes: bool) -> Array:
+	var info: Dictionary = files[f.file]
+	var keys := {}
+	for k in range(f.line, f.end):
+		var c: String = info.code[k]
+		var t := c.strip_edges()
+		if t.begins_with("func ") or t.begins_with("static func "):
+			continue
+		if writes:
+			if t.begins_with("var ") or t.begins_with("const "):
+				continue
+			for m in _re.write.search_all(c):
+				if m.get_string(1) != "self":
+					var key := _last_key(_raw(info, k, m, 2))
+					if key != "":
+						keys[key] = true
+			continue
+		for m in _re.read.search_all(c):
+			var rest := c.substr(m.get_end()).strip_edges(true, false)
+			if rest.begins_with("=") and not rest.begins_with("=="):
+				continue
+			var parts: Array = []
+			for pm in _re.chain_part.search_all(_raw(info, k, m, 2)):
+				parts.append(pm.get_string(1) if pm.get_string(1) != "" else pm.get_string(2))
+			if rest.begins_with("("):
+				parts.pop_back()
+			for i in range(parts.size() - 1, -1, -1):
+				if parts[i] != "":
+					keys[parts[i]] = true
+					break
+	var out := keys.keys()
+	out.sort()
+	return out
 
 
 # Ranking: severity x heat (every tick > every frame > other) x dependents. Determinism risks first on ties.

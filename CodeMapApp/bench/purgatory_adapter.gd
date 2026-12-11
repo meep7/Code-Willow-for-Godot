@@ -49,6 +49,23 @@ func characters() -> Array:
 	return out
 
 
+## What's wrong with a setup before it is played ("" when nothing): a misspelt name would otherwise stop the bench
+## with an engine error partway through a hunt.
+func setup_problem(m: Dictionary) -> String:
+	for k in ["p1", "p2"]:
+		if not FileAccess.file_exists(CHAR_DIR % m[k]):
+			return "No character called '%s'. Characters: %s." % [m[k], ", ".join(characters())]
+	if not FileAccess.file_exists(STAGE_DIR % m.stage):
+		var st: Array = []
+		var d := DirAccess.open("res://data/stages")
+		if d:
+			for f in d.get_files():
+				if f.ends_with(".json"):
+					st.append(f.get_basename())
+		return "No stage called '%s'. Stages: %s." % [m.stage, ", ".join(st)]
+	return ""
+
+
 ## setup: {"p1", "p2", "stage", "stocks" (-1 = the stage's own)}. `share` reuses another ctx's character
 ## and stage Dictionaries (with whatever the sim cached in them) instead of loading fresh copies.
 func setup(m: Dictionary, share: Dictionary = {}) -> Dictionary:
