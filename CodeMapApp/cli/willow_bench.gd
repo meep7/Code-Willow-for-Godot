@@ -5,14 +5,18 @@ extends SceneTree
 ##
 ## Commands
 ##   record   make a recording from seeded random inputs      --p1 alex --p2 shrike --stage flat --ticks 3600 --seed 1 [--stocks 999] [--name NAME]
+##            --driver cpu: the game's own CPU plays both sides (--driver mixed: CPU as P1, random keys as P2); --skill 0.8
 ##   import   turn one of the game's own replay files into a recording (and check the replay's own checksums)   --file user://replays/x.json [--name NAME]
 ##   verify   replay recordings and compare every tick's state hash with the one saved: unchanged, or changed at tick N
 ##   check    determinism: replay each recording twice (fresh data, then data the first run already used) and compare tick by tick
 ##   rollback rollback check: every --every ticks, go back --depth ticks, re-simulate with wrong guesses then the real inputs, compare
 ##   bench    time the sim over a recording --runs times; --save NAME keeps the timing, --against NAME compares with a saved one
 ##   hunt     look for crashes: play many seeds and keep only the matches that raise script errors, as recordings
-##            --p1 char2 --p2 alex,clark --stage flat --seeds 1-50 --ticks 7200
+##            --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200 [--driver cpu] [--stocks N]
+##            Seeds walk through every P1, then every P2; the stage changes every seed. Ends with which moves each character never used.
 ##   suite    verify + check + rollback on every recording: the one command to run before a commit (exit code 1 on any failure)
+##   at       replay one recording up to a tick and show each player's state just before and after it, to see why it broke
+##            NAME --tick 2228 [--keys action,move,form] [--before 3]
 ##   list     show the recordings
 ## Options for all: --dir DIR (default user://willow), --adapter FILE (default bench/purgatory_adapter.gd next to this tool),
 ##   --out FILE (also write the report as Markdown), recording names after the command (default: all recordings).
@@ -24,12 +28,19 @@ class ErrLog extends Logger:
 	var tick := -1
 	var where := ""
 	var _lock := Mutex.new()
-	func _log_error(function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, _bt: Array[ScriptBacktrace]) -> void:
+	func _log_error(function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, bt: Array[ScriptBacktrace]) -> void:
 		if error_type == ERROR_TYPE_WARNING:
 			return
+		# the script call chain, newest first: "in_end_lag:781 < _resolve_attacks:3890 < step:470"
+		var chain: PackedStringArray = []
+		for b in bt:
+			for i in mini(b.get_frame_count(), 5):
+				chain.append("%s:%d" % [b.get_frame_function(i), b.get_frame_line(i)])
+			if not chain.is_empty():
+				break
 		_lock.lock()
 		if entries.size() < 5000:
-			entries.append({"where": where, "tick": tick, "at": "%s:%d" % [file, line], "func": function, "msg": rationale if rationale != "" else code})
+			entries.append({"where": where, "tick": tick, "at": "%s:%d" % [file, line], "func": function, "msg": rationale if rationale != "" else code, "chain": " < ".join(chain)})
 		_lock.unlock()
 
 var A                  # the game adapter
@@ -89,6 +100,7 @@ func _init() -> void:
 		"suite": _suite()
 		"hunt": _hunt()
 		"list": _list()
+		"at": _at()
 		_:
 			_usage()
 			failures += 1
@@ -197,7 +209,7 @@ func _errors_since(mark: int, label: String) -> String:
 	failures += 1
 	var kinds := {}
 	for e in es:
-		var k: String = "%s (%s)" % [e.msg, e.at]
+		var k: String = "%s (%s%s)" % [e.msg, e.at, ", called from " + e.chain if e.get("chain", "") != "" else ""]
 		if not kinds.has(k):
 			kinds[k] = [0, e.tick]
 		kinds[k][0] += 1
@@ -234,23 +246,18 @@ func _record() -> void:
 		setup.stocks = int(opts.stocks)
 	var ticks := int(opts.get("ticks", "3600"))
 	var seed_v := int(opts.get("seed", "1"))
-	var rng := RandomNumberGenerator.new()
-	rng.seed = seed_v
-	var inputs := [PackedInt64Array(), PackedInt64Array()]
 	var hold := int(opts.get("hold", "6"))  # ticks each random input is held, like a person would
-	var cur := [0, 0]
-	for t in ticks:
-		if t % hold == 0:
-			cur = [A.random_input(rng, 0), A.random_input(rng, 1)]
-		inputs[0].append(cur[0])
-		inputs[1].append(cur[1])
+	var driver: String = opts.get("driver", "random")
 	var mark: int = errlog.entries.size()
-	var res := _play(setup, inputs)
+	var res := _play_driven(setup, ticks, driver, seed_v, hold)
+	if res.is_empty():
+		return
 	var hashes: Array = Array(res.hashes)
-	var name: String = opts.get("name", "%s_vs_%s_%s_s%d" % [setup.p1, setup.p2, setup.stage, seed_v])
-	var saved := _save(name, setup, inputs, hashes, "random inputs, seed %d, held %d ticks" % [seed_v, hold])
-	_out("Recorded **%s**: %s vs %s on %s, %d ticks%s." % [saved, setup.p1, setup.p2, setup.stage, ticks,
-		", match ended before the last tick (the sim freezes after a win)" if A.finished(res.ctx) else ""])
+	var tag := "" if driver == "random" else "_" + driver
+	var name: String = opts.get("name", "%s_vs_%s_%s%s_s%d" % [setup.p1, setup.p2, setup.stage, tag, seed_v])
+	var saved := _save(name, setup, res.inputs, hashes, "%s inputs, seed %d, held %d ticks" % [driver, seed_v, hold])
+	_out("Recorded **%s**: %s vs %s on %s, %d ticks%s. Stocks lost: %s." % [saved, setup.p1, setup.p2, setup.stage, hashes.size(),
+		", the match ended there" if A.finished(res.ctx) else "", res.lost])
 	var e := _errors_since(mark, saved)
 	if e != "":
 		_out(e)
@@ -258,10 +265,9 @@ func _record() -> void:
 
 func _hunt() -> void:
 	var base: Dictionary = A.default_setup()
-	for k in ["stage"]:
-		if opts.has(k):
-			base[k] = opts[k]
-	base.stocks = int(opts.get("stocks", "999"))
+	var stages: PackedStringArray = str(opts.get("stage", base.stage)).split(",")
+	var driver: String = opts.get("driver", "random")
+	base.stocks = int(opts.get("stocks", "999" if driver == "random" else "-1"))
 	var p1s: PackedStringArray = str(opts.get("p1", base.p1)).split(",")
 	var p2s: PackedStringArray = str(opts.get("p2", base.p2)).split(",")
 	var range_txt: String = opts.get("seeds", "1-20")
@@ -271,29 +277,139 @@ func _hunt() -> void:
 	var hold := int(opts.get("hold", "6"))
 	var found := 0
 	var played := 0
+	var total_ticks := 0
+	var kos := 0
+	var cover := {}
+	var t0 := Time.get_ticks_msec()
 	for sd in range(lo, hi + 1):
 		var setup := base.duplicate()
 		setup.p1 = p1s[sd % p1s.size()]
 		setup.p2 = p2s[(sd / p1s.size()) % p2s.size()]
-		var rng := RandomNumberGenerator.new()
-		rng.seed = sd
-		var inputs := [PackedInt64Array(), PackedInt64Array()]
-		var cur := [0, 0]
-		for t in ticks:
-			if t % hold == 0:
-				cur = [A.random_input(rng, 0), A.random_input(rng, 1)]
-			inputs[0].append(cur[0])
-			inputs[1].append(cur[1])
+		setup.stage = stages[(sd + sd / (p1s.size() * p2s.size())) % stages.size()]
 		errlog.where = "seed %d" % sd
 		var mark: int = errlog.entries.size()
-		var res := _play(setup, inputs)
+		var res := _play_driven(setup, ticks, driver, sd, hold, cover)
+		if res.is_empty():
+			return
 		played += 1
+		total_ticks += res.hashes.size()
+		for n in res.lost:
+			kos += int(n)
 		if errlog.entries.size() > mark:
-			var name := _save("hunt_%s_vs_%s_%s_s%d" % [setup.p1, setup.p2, setup.stage, sd], setup, inputs, Array(res.hashes), "hunt: raised script errors, seed %d" % sd)
+			var tag := "" if driver == "random" else "_" + driver
+			var name := _save("hunt_%s_vs_%s_%s%s_s%d" % [setup.p1, setup.p2, setup.stage, tag, sd], setup, res.inputs, Array(res.hashes), "hunt (%s): raised script errors, seed %d" % [driver, sd])
 			found += 1
 			var e := _errors_since(mark, name)
 			_out(e)
-	_out("Hunted %d matches of %d ticks; %d raised script errors and were kept as recordings." % [played, ticks, found])
+	_out("Hunted %d matches (%s, %d ticks in all, %d stocks taken) in %.0f s; %d raised script errors and were kept as recordings." % [
+		played, driver, total_ticks, kos, (Time.get_ticks_msec() - t0) / 1000.0, found])
+	_out_coverage(cover)
+
+
+## Plays a match tick by tick, choosing inputs as it goes, and stops when the match ends.
+## driver: "random" (seeded keys, each held `hold` ticks), "cpu" (the game's CPU on both sides) or "mixed" (CPU as P1, random P2).
+## Returns {ctx, hashes, inputs, lost}, or {} when the adapter has no CPU.
+func _play_driven(setup: Dictionary, ticks: int, driver: String, sd: int, hold: int, cover: Dictionary = {}) -> Dictionary:
+	var ctx: Dictionary = A.setup(setup)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = sd
+	var cpus: Array = [null, null]
+	if driver != "random":
+		if not A.has_method("cpu") or A.cpu(1, 0.8) == null:
+			_out("This game's adapter has no CPU player, so --driver %s can't run." % driver)
+			failures += 1
+			return {}
+		var skill := float(opts.get("skill", "0.8"))
+		cpus[0] = A.cpu(sd * 2 + 1, skill)
+		if driver == "cpu":
+			cpus[1] = A.cpu(sd * 2 + 2, skill)
+	var ids: Array = [setup.p1, setup.p2]
+	var tracking: bool = A.has_method("moves_now")
+	if tracking:
+		for i in 2:
+			if not cover.has(ids[i]):
+				cover[ids[i]] = {"all": A.move_names(ctx, i), "seen": {}}
+	var inputs := [PackedInt64Array(), PackedInt64Array()]
+	var hashes := PackedInt64Array()
+	var cur := [0, 0]
+	for t in ticks:
+		if A.finished(ctx):
+			break
+		if t % hold == 0:
+			cur = [A.random_input(rng, 0), A.random_input(rng, 1)]
+		var now: Array = cur.duplicate()
+		for i in 2:
+			if cpus[i] != null:
+				errlog.tick = t
+				now[i] = A.cpu_input(cpus[i], ctx, i)
+		inputs[0].append(now[0])
+		inputs[1].append(now[1])
+		_step(ctx, now, t)
+		hashes.append(A.checksum(ctx))
+		if tracking:
+			var mv: Array = A.moves_now(ctx)
+			for i in 2:
+				if mv[i] != "":
+					cover[ids[i]].seen[mv[i]] = true
+	var lost: Array = A.stocks_lost(ctx) if A.has_method("stocks_lost") else []
+	return {"ctx": ctx, "hashes": hashes, "inputs": inputs, "lost": lost}
+
+
+## Which moves each character never performed: a recording library only proves the moves it uses.
+func _out_coverage(cover: Dictionary) -> void:
+	if cover.is_empty():
+		return
+	var t := "\n| Character | Moves used | Never used |\n|---|---|---|\n"
+	var ids: Array = cover.keys()
+	ids.sort()
+	for id in ids:
+		var all: Array = cover[id].all
+		var never: Array = all.filter(func(m): return not cover[id].seen.has(m))
+		never.sort()
+		t += "| %s | %d of %d | %s |\n" % [id, all.size() - never.size(), all.size(), ", ".join(never) if not never.is_empty() else "none"]
+	_out(t)
+
+
+func _at() -> void:
+	if names.is_empty() or not opts.has("tick"):
+		_out("Give a recording name and --tick N.")
+		failures += 1
+		return
+	var d := _load(names[0])
+	if d.is_empty():
+		return
+	var tick := int(opts.tick)
+	var before := int(opts.get("before", "2"))
+	var keys: Array = str(opts.keys).split(",") if opts.has("keys") else (A.FOCUS_KEYS if "FOCUS_KEYS" in A else [])
+	var ctx: Dictionary = A.setup(d.setup)
+	var t := "## %s around tick %d\n\n" % [d.name, tick]
+	for i in mini(tick + 1, d.inputs[0].size()):
+		if i >= tick - before:
+			t += "Tick %d, inputs %s\n%s" % [i, _inputs_text(d.inputs, i), _players_text(ctx, keys)]
+		var mark: int = errlog.entries.size()
+		_step(ctx, _tick_inputs(d.inputs, i), i)
+		if i >= tick - before:
+			for e in errlog.entries.slice(mark).slice(0, 3):
+				t += "  ERROR during this tick: %s (%s%s)\n" % [e.msg, e.at, ", called from " + e.chain if e.chain != "" else ""]
+	t += "After tick %d\n%s" % [tick, _players_text(ctx, keys)]
+	_out(t)
+
+
+func _players_text(ctx: Dictionary, keys: Array) -> String:
+	var st: Dictionary = A.state(ctx)
+	var t := ""
+	var players: Array = st.get("players", [])
+	for i in players.size():
+		var p: Dictionary = players[i]
+		var parts: PackedStringArray = []
+		for k in (keys if not keys.is_empty() else p.keys()):
+			if p.has(k) and not (p[k] is Dictionary or p[k] is Array):
+				var v = p[k]
+				if A.has_method("value_name"):
+					v = A.value_name(k, v)
+				parts.append("%s=%s" % [k, v])
+		t += "  P%d: %s\n" % [i + 1, ", ".join(parts)]
+	return t
 
 
 func _import() -> void:

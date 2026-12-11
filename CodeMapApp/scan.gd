@@ -49,6 +49,9 @@ const KIND_INFO := {
 	"constdata": {"title": "Sim writes to character or stage data", "group": "determinism",
 		"fix": "Treat character and stage Dictionaries as read-only, or keep the cache outside them; if it is a pure cache, silence with #@ok constdata.",
 		"risk": "Rollback saves only the state Dictionary; anything written elsewhere is not rolled back."},
+	"cachecopy": {"title": "Copy keeps another cache", "group": "determinism",
+		"fix": "Erase every cache key when copying (or keep all caches under one key, such as c._cache, and erase that).",
+		"risk": "The copy answers with a cached variant built from other data, so results depend on what happened earlier in the match or session."},
 	"outside": {"title": "Sim state written from outside the sim", "group": "determinism",
 		"fix": "Send the change through inputs or a sim function so every peer and every replay does the same.",
 		"risk": "A write from the view or a menu is not in the inputs, so replays and the other peer never see it."},
@@ -138,6 +141,7 @@ func scan(project_dir: String, options: Dictionary = {}) -> Dictionary:
 		f.heat = 3 if hot.has(fid) else 2 if warm.has(fid) else 1
 		f.sim = hot.has(fid) or _in_sim_dir(f.file)
 	_lint_determinism()
+	_lint_cachecopy()
 	_lint_outside()
 	_flag_shared()
 	_flag_complex_and_nesting()
@@ -494,6 +498,47 @@ func _lint_constdata(f: Dictionary, info: Dictionary) -> void:
 	var shown := ", ".join(names.keys().slice(0, 4))
 	_add("constdata", 2, f, f.file, lines[0][0], lines[-1][0], shown,
 		"%s writes %s (%d writes), which is passed in rather than part of the saved state." % [f.name, shown, lines.size()], "")
+
+
+# Sim functions that copy a Dictionary and erase the cache keys from the copy, but not all of them.
+# The cache keys are every "_name" that any sim function erases from a copy.
+func _lint_cachecopy() -> void:
+	var rx_erase := RegEx.create_from_string("\\.erase\\(\\s*\"(_\\w+)\"\\s*\\)")
+	var rx_lit := RegEx.create_from_string("\"(_\\w+)\"")
+	var found := {}
+	var family := {}
+	for fid in funcs:
+		var f: Dictionary = funcs[fid]
+		if not f.sim:
+			continue
+		var info: Dictionary = files[f.file]
+		var erased := {}
+		var dup := -1
+		for k in range(f.line, f.end):
+			var raw: String = info.lines[k]
+			var code: String = info.code[k]
+			if dup < 0 and ".duplicate(" in code:
+				dup = k + 1
+			for m in rx_erase.search_all(raw):
+				erased[m.get_string(1)] = true
+			# for k in ["_mc0", "_fc"]:  m.erase(k)
+			if code.strip_edges().begins_with("for ") and " in [" in code and (".erase(" in code or (k + 1 < f.end and ".erase(" in info.code[k + 1])):
+				for m in rx_lit.search_all(raw):
+					erased[m.get_string(1)] = true
+		if dup > 0 and erased.size() >= 2:
+			found[fid] = {"erased": erased, "dup": dup}
+			for e in erased:
+				family[e] = true
+	for fid in found:
+		var f: Dictionary = funcs[fid]
+		var info: Dictionary = files[f.file]
+		var missing: Array = family.keys().filter(func(e): return not found[fid].erased.has(e))
+		missing.sort()
+		if missing.is_empty() or _silenced(info, int(found[fid].dup) - 1, "cachecopy", f):
+			continue
+		var kept := ", ".join(missing)
+		_add("cachecopy", 2, f, f.file, found[fid].dup, found[fid].dup, kept,
+			"%s copies cached data and clears %s from the copy, but not %s, which other copies do clear." % [f.name, ", ".join(found[fid].erased.keys()), kept], "")
 
 
 # Sim state written by code that is not sim code (the view, menus, training tools).

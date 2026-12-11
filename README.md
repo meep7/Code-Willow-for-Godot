@@ -25,7 +25,7 @@ godot --headless --path CodeMapApp --script res://cli/willow_scan.gd -- --projec
 Next time, add `--compare scan.json` to mark each flag new, worse or better and list the fixed ones; `--fail-on-new` exits with code 2 when a new rollback risk appears.
 
 What it flags, most important first (severity x how often it runs x how many callers):
-- **Rollback risks** in sim code (everything reachable from `Sim.step`, plus `scripts/sim/`): floats, unseeded randomness, time/OS/delta, engine side effects, variables written outside the state, writes to character or stage data, sim state written from outside the sim, iteration over `keys()`.
+- **Rollback risks** in sim code (everything reachable from `Sim.step`, plus `scripts/sim/`): floats, unseeded randomness, time/OS/delta, engine side effects, variables written outside the state, writes to character or stage data, copies that keep another cached variant, sim state written from outside the sim, iteration over `keys()`.
 - **Structure**: state keys written by 4+ functions, complex functions (cyclomatic 21+), nesting 5+, duplicated blocks of 8+ lines, files that call each other.
 
 Silence a flag you've checked with `#@ok KIND` (for example `#@ok constdata`) on the line or the `func` line.
@@ -48,7 +48,10 @@ godot --headless --path /path/to/game --script /full/path/CodeMapApp/cli/willow_
   - `check`: plays each recording twice (fresh data, then data the first run already used) and compares tick by tick, so leftovers between matches show up.
   - `rollback`: every 5 ticks goes back 8, re-simulates with wrong guesses then the real inputs, and compares.
 - `bench --save before`, then after a change `bench --against before`: median time per tick over 7 runs. It only says faster or slower when the difference is bigger than the run-to-run noise; otherwise "inconclusive".
-- `hunt --p1 char2 --p2 alex,clark --seeds 1-50 --ticks 7200`: plays many matches and keeps the ones that raised script errors as recordings, with the tick and the line.
+- `hunt --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200`: plays many matches and keeps the ones that raised script errors as recordings, with the tick, the line and the calls that led there. It ends with a table of the moves each character never used, so you can see what the matches didn't test.
+  - `--driver cpu` has the game's own CPU play both sides (`--driver mixed`: CPU against random keys). CPU matches reach what random keys rarely do: kills, form changes and the CPU's own code. They stop when the match ends, using the stage's stocks unless you give `--stocks`.
+- `record ... --driver cpu`: the same for a single recording.
+- `at NAME --tick 2228`: replays a recording up to that tick and shows each player's action, move, form and position for the ticks before and after, plus any error raised in it. Add `--keys a,b,c` to pick the fields.
 
 Any script error raised during a bench run counts as a failure and is listed with its tick and line.
 Recordings are never overwritten. Keep a small library covering every character and stage: one recording only proves the moves it happens to use.

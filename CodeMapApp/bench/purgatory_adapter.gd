@@ -15,6 +15,9 @@ const NAME := "Purgatory"
 const CHAR_DIR := "res://data/characters/%s.json"
 const STAGE_DIR := "res://data/stages/%s.json"
 
+## Player fields the bench's `at` command shows by default.
+const FOCUS_KEYS := ["action", "action_tick", "move", "lg_move", "queued", "form", "grounded", "hitlag", "hitstun", "stocks", "damage", "x", "y"]
+
 var _sim: GDScript
 var _loader: GDScript
 var _inp: GDScript
@@ -103,6 +106,59 @@ func random_input(rng: RandomNumberGenerator, _player: int) -> int:
 	if rng.randi_range(0, 3) == 0:
 		v |= [I.ATK_UP, I.ATK_DOWN, I.ATK_LEFT, I.ATK_RIGHT][rng.randi_range(0, 3)]
 	return v
+
+
+## A player driven by the game's own CPU (scripts/ai/simple_ai.gd), or null if the game has none.
+## CPU matches reach what random keys rarely do: kills, stock losses and form changes.
+func cpu(seed_v: int, skill: float) -> Object:
+	if not ResourceLoader.exists("res://scripts/ai/simple_ai.gd"):
+		return null
+	var s: GDScript = load("res://scripts/ai/simple_ai.gd")
+	return s.new(seed_v, skill)
+
+
+func cpu_input(drv: Object, ctx: Dictionary, me: int) -> int:
+	return int(drv.think(ctx.state, me, ctx.chars, ctx.stage))
+
+
+## Readable names for enum fields in `at` output.
+func value_name(key: String, v: Variant) -> Variant:
+	if key == "action":
+		var names: Array = _sim.Act.keys()
+		return names[int(v)] if int(v) >= 0 and int(v) < names.size() else v
+	if key == "form":
+		return ["neutral", "hellish", "heavenly"][int(v)] if int(v) >= 0 and int(v) < 3 else v
+	return v
+
+
+## The move each player is doing right now ("" when none), for move coverage.
+## Any action can carry a move (throws run while holding), and every action change clears it.
+func moves_now(ctx: Dictionary) -> Array:
+	var out: Array = []
+	for p in ctx.state.players:
+		out.append(str(p.move))
+	return out
+
+
+## Every move a character has, in any form.
+func move_names(ctx: Dictionary, i: int) -> Array:
+	var c: Dictionary = ctx.chars[i]
+	var names: Dictionary = {}
+	for m in c.get("moves", {}):
+		names[m] = true
+	for f in c.get("forms", {}).values():
+		if f is Dictionary and f.get("moves") is Dictionary:
+			for m in f.moves:
+				names[m] = true
+	return names.keys()
+
+
+## Stocks each player has lost so far.
+func stocks_lost(ctx: Dictionary) -> Array:
+	var out: Array = []
+	for p in ctx.state.players:
+		out.append(int(ctx.stage.get("stocks", 0)) - int(p.stocks))
+	return out
 
 
 ## Reads one of Purgatory's own replay files (user://replays/*.json): inputs per tick plus its checksums.
