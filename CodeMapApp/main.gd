@@ -216,7 +216,7 @@ func _draw_board() -> void:
 		if data.planes.has(p):
 			var s: Dictionary = data.planes[p]
 			var info := Label.new()
-			info.text = "avg frame %.1f ms, worst %.1f ms\nslow frames: %d" % [s.total_usec / s.frames / 1000.0, s.max_usec / 1000.0, s.over_budget]
+			info.text = "avg frame %.1f ms, worst %.1f ms\nslow frames: %d" % [s.total_usec / maxf(s.frames, 1) / 1000.0, s.max_usec / 1000.0, s.over_budget]
 			var old: Dictionary = before.get("planes", {}).get(p, {})
 			if old.get("frames", 0) > 0 and s.frames > 0:
 				info.text += "\nbefore: avg %.1f ms, worst %.1f ms" % [old.total_usec / old.frames / 1000.0, old.max_usec / 1000.0]

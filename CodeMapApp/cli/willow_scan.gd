@@ -10,6 +10,7 @@ extends SceneTree
 ##   --sim-dir DIR/     folder whose functions all count as sim code (repeatable; default scripts/sim/)
 ##   --include-tests    also scan tests/
 ##   --top N            flags shown in the Markdown (default 60)
+##   --fail-on-new      exit with code 2 when --compare finds new or worse rollback risks (for a pre-commit check)
 ## Exit code: 0, or 2 when --fail-on-new is given and the scan found new determinism flags.
 const Scan := preload("res://scan.gd")
 
@@ -56,18 +57,26 @@ func _init() -> void:
 	var md: String = s.markdown(report, top)
 	if out != "":
 		var f := FileAccess.open(out, FileAccess.WRITE)
+		if f == null:
+			printerr("willow scan: cannot write " + out)
+			quit(1)
+			return
 		f.store_string(md)
 		print("wrote ", out)
 	else:
 		print(md)
 	if json_out != "":
 		var f2 := FileAccess.open(json_out, FileAccess.WRITE)
+		if f2 == null:
+			printerr("willow scan: cannot write " + json_out)
+			quit(1)
+			return
 		f2.store_string(JSON.stringify(report, "\t"))
 		print("wrote ", json_out)
 	print("willow scan: %d flags in %d files (%d ms)" % [report.stats.flags, report.stats.files, report.stats.ms])
 	var code := 0
 	if fail_on_new:
 		for fl in report.flags:
-			if fl.get("change", "") == "new" and fl.group == "determinism":
+			if fl.get("change", "") in ["new", "worse"] and fl.group == "determinism":
 				code = 2
 	quit(code)

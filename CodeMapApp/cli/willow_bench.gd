@@ -181,9 +181,15 @@ func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: 
 			run.append(int(inputs[p][t]))
 		runs.append(run)
 		t = j
+	# JSON numbers are doubles: a hash past 2^53 would come back changed, and every verify would fail at tick 0.
+	var safe := hashes.map(func(h): return h if absi(int(h)) < (1 << 53) else str(h))
 	var d := {"willow_recording": 1, "game": A.NAME, "name": final, "created": Time.get_datetime_string_from_system(false, true),
-		"setup": setup, "players": inputs.size(), "ticks": ticks, "runs": runs, "hashes": hashes, "note": note}
+		"setup": setup, "players": inputs.size(), "ticks": ticks, "runs": runs, "hashes": safe, "note": note}
 	var f := FileAccess.open(_abs(_rec_path(final)), FileAccess.WRITE)
+	if f == null:
+		_out("- **Could not save %s**: %s" % [final, error_string(FileAccess.get_open_error())])
+		failures += 1
+		return final
 	f.store_string(JSON.stringify(d))
 	f.close()
 	return final
@@ -511,14 +517,15 @@ func _check(d: Dictionary) -> bool:
 # --- rollback -----------------------------------------------------------------------
 
 func _rollback(d: Dictionary) -> bool:
-	var depth := int(opts.get("depth", "8"))
-	var every := int(opts.get("every", "5"))
+	var depth := maxi(int(opts.get("depth", "8")), 1)
+	var every := maxi(int(opts.get("every", "5")), 1)
 	var ticks: int = d.inputs[0].size()
 	var ctx: Dictionary = A.setup(d.setup)
 	var snaps := {}
 	var straight := PackedInt64Array()
 	for t in ticks:
-		snaps[t] = A.snapshot(ctx)  # state at the START of tick t
+		if t % every == 0:  # the checks below roll back to every `every`-th tick, so only those are kept
+			snaps[t] = A.snapshot(ctx)  # state at the START of tick t
 		_step(ctx, _tick_inputs(d.inputs, t), t)
 		straight.append(A.checksum(ctx))
 	var checked := 0

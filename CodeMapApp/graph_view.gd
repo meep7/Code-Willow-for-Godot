@@ -124,6 +124,8 @@ func set_report(r: Dictionary) -> void:
 		where.text = "No call graph in this scan. Press Scan in Code flags to build one." if not r.is_empty() else "Scan a game in Code flags first."
 		_clear()
 		return
+	history = history.filter(func(x): return nodes.has(x))  # a rescan can rename or remove functions
+	back.disabled = history.is_empty()
 	if nodes.has(focus_id):
 		focus(focus_id, false)
 	else:
@@ -346,6 +348,8 @@ func _details() -> void:
 	var chain := path_to(focus_id)
 	if chain.size() > 1:
 		t += "Reached by: %s\n" % " > ".join(chain.map(func(x): return str(nodes[x].n)))
+	elif chain.size() == 1:
+		t += "This is where the %s starts.\n" % ("sim's tick" if int(n.h) == 3 else "frame")
 	elif chain.is_empty():
 		t += "Not reached from the sim's step or a per-frame function (may run from a menu, a signal or a call by name).\n"
 	var fl: Array = flags_by.get(focus_id, [])

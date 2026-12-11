@@ -102,7 +102,10 @@ func _init() -> void:
 		"write": "(?<![\\w.$])([a-z_]\\w*)((?:\\.[A-Za-z_]\\w*|\\[[^\\]\\[]*\\])+)\\s*([-+*/%|&^]?=|<<=|>>=)(?!=)",
 		"chain_part": "\\.([A-Za-z_]\\w*)|\\[\\s*\"(\\w+)\"\\s*\\]|\\[[^\\]]*\\]",
 		"outside": "\\b(?:state|sim_state)\\b(?:\\.\\w+|\\[[^\\]]+\\])+\\s*(?:[-+*/%|&^]?=)(?!=)",
-		"filevar": "^(?:static\\s+)?var\\s+([A-Za-z_]\\w*)",
+		"typed": "(?:\\bvar\\s+|[(,]\\s*)([A-Za-z_]\\w*)\\s*:\\s*([A-Z]\\w*)\\b",
+		"newed": "\\bvar\\s+([A-Za-z_]\\w*)\\s*(?::\\s*\\w+\\s*)?:?=\\s*([A-Z]\\w*)\\.new\\s*\\(",
+		"extends": "^extends\\s+(?:([A-Za-z_]\\w*)|\"(res://[^\"]+\\.gd)\")",
+		"filevar": "^(?:@\\w+(?:\\([^)]*\\))?\\s+)*(?:static\\s+)?var\\s+([A-Za-z_]\\w*)",
 		"ok": "#@ok\\s+([\\w, ]+)",
 		"branch": "\\b(?:if|elif|for|while|and|or)\\b|&&|\\|\\|",
 	}
@@ -196,7 +199,8 @@ func _read_file(rel: String) -> void:
 		var parts := _split(line, st)
 		code.append(parts[0])
 		comment.append(parts[1])
-	var info := {"rel": rel, "lines": raw, "code": code, "comment": comment, "cls": "", "aliases": {}, "funcs": [], "vars": {}}
+	var info := {"rel": rel, "lines": raw, "code": code, "comment": comment, "cls": "", "aliases": {}, "funcs": [], "vars": {},
+		"types": {}, "base": ""}
 	files[rel] = info
 	var i := 0
 	var n := raw.size()
@@ -213,10 +217,21 @@ func _read_file(rel: String) -> void:
 		if m:
 			info.cls = m.get_string(1)
 			by_class[info.cls] = rel
-		m = _re.alias.search(c)
+		m = _re.alias.search(raw[i].left(c.length()))  # the path is a string, so read the original text
 		if m:
 			info.aliases[m.get_string(1)] = m.get_string(2).trim_prefix("res://")
-		if raw[i].begins_with("var ") or raw[i].begins_with("static var "):
+		m = _re.extends.search(raw[i].left(c.length()))
+		if m:
+			info.base = m.get_string(1) if m.get_string(1) != "" else m.get_string(2)
+		# variables and parameters with a known script type, so `ai.think()` can be followed to that script
+		for rx in [_re.typed, _re.newed]:
+			for tm in rx.search_all(c):
+				var vname: String = tm.get_string(1)
+				var tname: String = tm.get_string(2)
+				if info.types.get(vname, tname) != tname:
+					tname = "?"  # the same name holds different types in this file: don't guess
+				info.types[vname] = tname
+		if not raw[i].begins_with("\t") and not raw[i].begins_with(" "):  # member vars, @export and @onready ones too
 			m = _re.filevar.search(c)
 			if m:
 				info.vars[m.get_string(1)] = i + 1
@@ -311,6 +326,25 @@ func _indent(line: String) -> int:
 
 # --- call graph --------------------------------------------------------------
 
+# The file a class name, preload alias or `extends` path stands for, as seen from one file.
+func _type_file(info: Dictionary, tname: String) -> String:
+	if tname.begins_with("res://"):
+		return tname.trim_prefix("res://")
+	if by_class.has(tname):
+		return by_class[tname]
+	return info.aliases.get(tname, "")
+
+
+# The function a file runs for `meth`: its own, or one it inherits through `extends`.
+func _find_method(by_name_in_file: Dictionary, file: String, meth: String) -> String:
+	for depth in 10:
+		var tid: String = by_name_in_file.get("%s:%s" % [file, meth], "")
+		if tid != "" or not files.has(file) or files[file].base == "":
+			return tid
+		file = _type_file(files[file], files[file].base)
+	return ""
+
+
 func _resolve_calls() -> void:
 	var by_name_in_file := {}
 	for fid in funcs:
@@ -325,18 +359,25 @@ func _resolve_calls() -> void:
 				var target: String = m.get_string(1)
 				var meth: String = m.get_string(2)
 				var tfile := ""
-				if by_class.has(target):
-					tfile = by_class[target]
-				elif info.aliases.has(target):
-					tfile = info.aliases[target]
-				elif target == "self":
+				if target == "self":
 					tfile = f.file
+				elif target == "super":
+					tfile = _type_file(info, info.base) if info.base != "" else ""
+				else:
+					tfile = _type_file(info, target)
+					if tfile == "" and info.types.has(target):
+						tfile = _type_file(info, info.types[target])
 				if tfile != "":
-					var tid: String = by_name_in_file.get("%s:%s" % [tfile, meth], "")
+					var tid: String = _find_method(by_name_in_file, tfile, meth)
 					if tid != "" and not f.calls.has(tid):
 						f.calls[tid] = k + 1  # first line that calls it
 			for m in _re.bcall.search_all(c):
-				var tid2: String = by_name_in_file.get("%s:%s" % [f.file, m.get_string(1)], "")
+				var tid2 := ""
+				if m.get_string(1) == "super":  # super(): the parent's version of this function
+					if info.base != "":
+						tid2 = _find_method(by_name_in_file, _type_file(info, info.base), f.name)
+				else:
+					tid2 = _find_method(by_name_in_file, f.file, m.get_string(1))
 				if tid2 != "" and tid2 != fid and not f.calls.has(tid2):
 					f.calls[tid2] = k + 1
 	for fid in funcs:
@@ -394,10 +435,12 @@ func _silenced(info: Dictionary, line_idx: int, kind: String, f: Dictionary = {}
 	return false
 
 
-func _add(kind: String, sev: int, f: Dictionary, file: String, line: int, end: int, detail: String, reason: String, key: String = "") -> void:
+# key keeps a flag's id the same when its detail changes (one more float, complexity 60 -> 61), so a
+# comparison with a baseline says "worse" instead of "new" plus "fixed". amount is how big it is.
+func _add(kind: String, sev: int, f: Dictionary, file: String, line: int, end: int, detail: String, reason: String, key: String = "", amount: int = 0) -> void:
 	var info: Dictionary = KIND_INFO[kind]
 	flags.append({
-		"id": "%s|%s|%s|%s" % [kind, file, f.get("name", ""), key if key != "" else detail],
+		"id": "%s|%s|%s|%s" % [kind, file, f.get("name", ""), key if key != "" else detail], "amount": amount,
 		"kind": kind, "group": info.group, "title": info.title, "severity": sev,
 		"file": file, "line": line, "end": end, "func": f.get("name", ""), "fid": f.get("id", ""),
 		"heat": int(f.get("heat", 1)), "callers": f.get("callers", {}).size(),
@@ -413,6 +456,12 @@ func _lint_determinism() -> void:
 			continue
 		var info: Dictionary = files[f.file]
 		var hits := {}  # kind -> [line numbers, sample]
+		# `delta` means engine time unless the function declares its own local of that name
+		var own_delta := false
+		for k in range(f.line, f.end):
+			var st: String = info.code[k].strip_edges()
+			if st.begins_with("var delta") and st.substr(9, 1) in ["", " ", ":", "="]:
+				own_delta = true
 		for k in range(f.line - 1, f.end):
 			var c: String = info.code[k]
 			if c.strip_edges() == "":
@@ -422,7 +471,12 @@ func _lint_determinism() -> void:
 					# the signature: only flag float parameters or return types
 					if not (": float" in c or "-> float" in c):
 						continue
-				var m: RegExMatch = _re[kind].search(c)
+				var m: RegExMatch = null
+				for mm in _re[kind].search_all(c):
+					if kind == "time" and own_delta and mm.get_string() == "delta":
+						continue
+					m = mm
+					break
 				if m and not _silenced(info, k, kind, f):
 					var h: Array = hits.get_or_add(kind, [])
 					h.append([k + 1, m.get_string().strip_edges()])
@@ -439,7 +493,7 @@ func _lint_determinism() -> void:
 			if kind == "engine" and words.keys().all(func(w): return str(w).begins_with("print") or str(w).begins_with("push_")):
 				sev = 1  # printing is a cost, not a desync
 			_add(kind, sev, f, f.file, h[0][0], h[-1][0], shown,
-				"%s uses %s on %s." % [f.name, shown, where], "")
+				"%s uses %s on %s." % [f.name, shown, where], kind, h.size())
 		_lint_constdata(f, info)
 		_lint_globalvar(f, info)
 
@@ -473,7 +527,7 @@ func _lint_globalvar(f: Dictionary, info: Dictionary) -> void:
 		names[x[1]] = true
 	var shown := ", ".join(names.keys().slice(0, 4))
 	_add("globalvar", 3, f, f.file, lines[0][0], lines[-1][0], shown,
-		"%s changes %s, a variable of the script rather than of the state (%d writes)." % [f.name, shown, lines.size()], "")
+		"%s changes %s, a variable of the script rather than of the state (%d writes)." % [f.name, shown, lines.size()], "globalvar", lines.size())
 
 
 # Sim functions that write into character or stage Dictionaries (rollback saves only the state).
@@ -498,7 +552,7 @@ func _lint_constdata(f: Dictionary, info: Dictionary) -> void:
 		names[x[1]] = true
 	var shown := ", ".join(names.keys().slice(0, 4))
 	_add("constdata", 2, f, f.file, lines[0][0], lines[-1][0], shown,
-		"%s writes %s (%d writes), which is passed in rather than part of the saved state." % [f.name, shown, lines.size()], "")
+		"%s writes %s (%d writes), which is passed in rather than part of the saved state." % [f.name, shown, lines.size()], "constdata", lines.size())
 
 
 # Sim functions that copy a Dictionary and erase the cache keys from the copy, but not all of them.
@@ -539,7 +593,7 @@ func _lint_cachecopy() -> void:
 			continue
 		var kept := ", ".join(missing)
 		_add("cachecopy", 2, f, f.file, found[fid].dup, found[fid].dup, kept,
-			"%s copies cached data and clears %s from the copy, but not %s, which other copies do clear." % [f.name, ", ".join(found[fid].erased.keys()), kept], "")
+			"%s copies cached data and clears %s from the copy, but not %s, which other copies do clear." % [f.name, ", ".join(found[fid].erased.keys()), kept], "cachecopy", missing.size())
 
 
 # Sim state written by code that is not sim code (the view, menus, training tools).
@@ -558,7 +612,7 @@ func _lint_outside() -> void:
 		if lines.is_empty():
 			continue
 		_add("outside", 2, f, f.file, lines[0][0], lines[-1][0], lines[0][1],
-			"%s writes sim state directly (%d writes, first: %s)." % [f.name, lines.size(), lines[0][1]], "")
+			"%s writes sim state directly (%d writes, first: %s)." % [f.name, lines.size(), lines[0][1]], "outside", lines.size())
 
 
 func _flag_shared() -> void:
@@ -609,7 +663,7 @@ func _flag_shared() -> void:
 		var f: Dictionary = funcs[first_fid]
 		var fake := {"name": "", "heat": 3 if hot > 0 else f.heat, "callers": {}}
 		_add("shared", sev, fake, f.file, w[first_fid], w[first_fid], key,
-			"Key `%s` is written by %d functions (%d run every tick): %s%s." % [key, w.size(), hot, ", ".join(names.slice(0, 8)), "..." if names.size() > 8 else ""], key)
+			"Key `%s` is written by %d functions (%d run every tick): %s%s." % [key, w.size(), hot, ", ".join(names.slice(0, 8)), "..." if names.size() > 8 else ""], key, w.size())
 
 
 # The original text of a match group (the code copy has string contents blanked out).
@@ -659,10 +713,10 @@ func _flag_complex_and_nesting() -> void:
 		if cc >= int(cfg.complex_min) and not _silenced(info, f.line - 1, "complex"):
 			var sev := 1 if cc <= 30 else 2 if cc <= 50 else 3
 			_add("complex", sev, f, f.file, f.line, f.end, "complexity %d" % cc,
-				"%s has cyclomatic complexity %d over %d lines (grade %s)." % [f.name, cc, f.end - f.line + 1, _grade(cc)], "")
+				"%s has cyclomatic complexity %d over %d lines (grade %s)." % [f.name, cc, f.end - f.line + 1, _grade(cc)], "complex", cc)
 		if deepest >= int(cfg.nest_min) and not _silenced(info, deep_line - 1, "nesting", f):
 			_add("nesting", 1 if deepest < 7 else 2, f, f.file, deep_line, deep_line, "%d levels" % deepest,
-				"%s nests %d blocks deep (deepest at line %d)." % [f.name, deepest, deep_line], "")
+				"%s nests %d blocks deep (deepest at line %d)." % [f.name, deepest, deep_line], "nesting", deepest)
 
 
 func _grade(cc: int) -> String:
@@ -746,7 +800,7 @@ func _flag_duplicates() -> void:
 					_add("duplicate", 1 if length < 16 else 2, f, rel_a, a_line, a_end,
 						"%s:%d" % [rel_b, b_line],
 						"%d lines in %s (line %d) repeat in %s (line %d%s)." % [length, rel_a, a_line, rel_b, b_line, ", " + str(fb.get("name", "")) if fb.has("name") else ""],
-						"%s|%s|%s" % [rel_b, fb.get("name", ""), str(length / 4)])
+						"%s|%s" % [rel_b, fb.get("name", "")], length)
 			if cur != -999:
 				run_start = cur
 				prev = cur
@@ -811,6 +865,12 @@ func _graph(frame_roots: Array) -> Dictionary:
 
 # Ranking: severity x heat (every tick > every frame > other) x dependents. Determinism risks first on ties.
 func _rank() -> void:
+	var ids := {}
+	for fl in flags:  # two flags of the same kind between the same functions: keep their ids apart
+		var n: int = ids.get(fl.id, 0) + 1
+		ids[fl.id] = n
+		if n > 1:
+			fl.id += "#%d" % n
 	for fl in flags:
 		var sev_w: int = [0, 1, 3, 9][fl.severity]
 		var heat_w: int = [0, 1, 2, 4][fl.heat]
@@ -840,6 +900,10 @@ static func compare(now: Dictionary, before: Dictionary) -> Dictionary:
 		elif fl.severity > int(old[fl.id].severity):
 			fl.change = "worse"
 		elif fl.severity < int(old[fl.id].severity):
+			fl.change = "better"
+		elif int(fl.get("amount", 0)) > int(old[fl.id].get("amount", 0)):
+			fl.change = "worse"
+		elif int(fl.get("amount", 0)) < int(old[fl.id].get("amount", 0)):
 			fl.change = "better"
 		else:
 			fl.change = "same"
@@ -877,7 +941,8 @@ func markdown(report: Dictionary, limit: int = 60) -> String:
 			t += "| %s | %d |\n" % [KIND_INFO[kind].title, counts[kind]]
 	if report.has("fixed"):
 		var newc: int = report.flags.filter(func(f): return f.get("change", "") == "new").size()
-		t += "\nSince the last scan: %d new, %d fixed.\n" % [newc, report.fixed.size()]
+		var worse: int = report.flags.filter(func(f): return f.get("change", "") == "worse").size()
+		t += "\nSince the last scan: %d new, %d worse, %d fixed.\n" % [newc, worse, report.fixed.size()]
 	t += "\n## Ranked flags (top %d)\n\n" % mini(limit, report.flags.size())
 	var heat_names := ["", "other", "every frame", "every sim tick"]
 	for fl in report.flags.slice(0, limit):

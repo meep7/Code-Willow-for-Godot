@@ -22,7 +22,9 @@ It is the game's existing recorder plus two things: it measures its own cost (sh
 godot --headless --path CodeMapApp --script res://cli/willow_scan.gd -- --project /path/to/game --out scan.md --json scan.json
 ```
 
-Next time, add `--compare scan.json` to mark each flag new, worse or better and list the fixed ones; `--fail-on-new` exits with code 2 when a new rollback risk appears.
+Next time, add `--compare scan.json` to mark each flag new, worse or better and list the fixed ones; `--fail-on-new` exits with code 2 when a rollback risk is new or worse. A flag keeps its identity when it grows (one more float in the same function, complexity 60 to 61), so it shows as worse rather than as one new flag and one fixed.
+
+It follows calls made through `class_name` names, `preload` constants, typed variables and parameters (`var ai: BaseAI`, `x := Foo.new()`), functions inherited through `extends`, and `super()`. Calls chosen at run time (`call("name")`, Callables) are not followed.
 
 What it flags, most important first (severity x how often it runs x how many callers):
 - **Rollback risks** in sim code (everything reachable from `Sim.step`, plus `scripts/sim/`): floats, unseeded randomness, time/OS/delta, engine side effects, variables written outside the state, writes to character or stage data, copies that keep another cached variant, sim state written from outside the sim, iteration over `keys()`.
@@ -70,6 +72,10 @@ Any script error raised during a bench run counts as a failure and is listed wit
 Recordings are never overwritten. Keep a small library covering every character and stage: one recording only proves the moves it happens to use.
 
 `bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions.
+
+## Tests
+
+`godot --headless --path CodeMapApp --script res://tests/scan_test.gd` scans `tests/fixture`, a tiny game with one example of everything the scanner should and should not flag, and prints PASS or FAIL. Run it after changing `scan.gd`.
 
 ## Not built yet
 
