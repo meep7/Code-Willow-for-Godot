@@ -8,7 +8,9 @@ extends SceneTree
 ##   --compare FILE     an earlier --json report: marks flags new / worse / better and lists fixed ones
 ##   --root Class.method   per-tick entry point (repeatable; default Sim.step)
 ##   --sim-dir DIR/     folder whose functions all count as sim code (repeatable; default scripts/sim/)
+##   --data-params a,b  parameter names that hold character or stage data (the constdata check)
 ##   --include-tests    also scan tests/
+## Any of these can also be set for a game in willow.cfg next to its project.godot (see scan.gd).
 ##   --top N            flags shown in the Markdown (default 60)
 ##   --fail-on-new      exit with code 2 when --compare finds new or worse rollback risks (for a pre-commit check)
 ## Exit code: 0, or 2 when --fail-on-new is given and the scan found new determinism flags.
@@ -35,6 +37,7 @@ func _init() -> void:
 			"--compare": compare = v; i += 1
 			"--root": opt.roots.append(v); i += 1
 			"--sim-dir": opt.sim_dirs.append(v); i += 1
+			"--data-params": opt.data_params = Array(v.split(",", false)); i += 1
 			"--top": top = int(v); i += 1
 			"--include-tests": opt.exclude = [".godot/", "addons/", ".git/"]
 			"--fail-on-new": fail_on_new = true

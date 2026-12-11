@@ -24,7 +24,22 @@ godot --headless --path CodeMapApp --script res://cli/willow_scan.gd -- --projec
 
 Next time, add `--compare scan.json` to mark each flag new, worse or better and list the fixed ones; `--fail-on-new` exits with code 2 when a rollback risk is new or worse. A flag keeps its identity when it grows (one more float in the same function, complexity 60 to 61), so it shows as worse rather than as one new flag and one fixed.
 
-It follows calls made through `class_name` names, `preload` constants, typed variables and parameters (`var ai: BaseAI`, `x := Foo.new()`), functions inherited through `extends`, and `super()`. Calls chosen at run time (`call("name")`, Callables) are not followed.
+It follows calls made through `class_name` names, autoloads (read from `project.godot`), `preload` constants, typed variables and parameters (`var ai: BaseAI`, `x := Foo.new()`, `var live: FrameData.Live`), functions inherited through `extends`, `super()`, and inner classes (an inner class's function is named `Live.observe`). Calls chosen at run time (`call("name")`, Callables, a variable of unknown type) can be named in a hint on a line inside the calling function or the line above it:
+
+```
+call(handler)  #@calls Sim.step, res://scripts/ui/hud.gd:refresh, menu.open
+```
+
+A target is `Class.func`, `Autoload.func`, `alias.func`, `path.gd:func`, or `file.func` where `file` is a script's name without `.gd`.
+
+A game can keep its scan settings in a `willow.cfg` file next to its `project.godot`, so the scan works the same from the app and the command line:
+
+```
+[scan]
+roots=["Sim.step"]
+sim_dirs=["scripts/sim/"]
+data_params=["c", "stage"]   # parameter names that hold character or stage data (the "writes to character data" check)
+```
 
 What it flags, most important first (severity x how often it runs x how many callers):
 - **Rollback risks** in sim code (everything reachable from `Sim.step`, plus `scripts/sim/`): floats, unseeded randomness, time/OS/delta, engine side effects, variables written outside the state, writes to character or stage data, copies that keep another cached variant, sim state written from outside the sim, iteration over `keys()`.
@@ -56,6 +71,8 @@ Run it inside the game's project, giving the tool's full path:
 godot --headless --path /path/to/game --script /full/path/CodeMapApp/cli/willow_bench.gd -- COMMAND [options] [--dir DIR]
 ```
 
+Recordings and timings go in the game's own `tests/willow/` folder, so you can commit them with the game and every machine checks the same set. A `.gdignore` file keeps the editor from importing them and exports from shipping them. To put them somewhere else, add `[bench] dir="res://..."` to `willow.cfg`, or pass `--dir`. `--scratch` uses `user://willow` for runs you don't want to keep. Recordings made by older versions are in `user://willow`: copy them into `tests/willow/recordings/`.
+
 - `record --p1 alex --p2 shrike --stage flat --ticks 3600 --seed 1`: makes a recording from seeded inputs (inputs plus a state hash for every tick).
 - `import --file user://replays/x.json`: turns one of the game's own replays into a recording.
 - `suite`: verify + check + rollback on every recording. The one command to run before a commit. Exit code 1 on any failure.
@@ -66,16 +83,25 @@ godot --headless --path /path/to/game --script /full/path/CodeMapApp/cli/willow_
 - `hunt --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200`: plays many matches and keeps the ones that raised script errors as recordings, with the tick, the line and the calls that led there. It ends with a table of the moves each character never used, so you can see what the matches didn't test.
   - `--driver cpu` has the game's own CPU play both sides (`--driver mixed`: CPU against random keys). CPU matches reach what random keys rarely do: kills, form changes and the CPU's own code. They stop when the match ends, using the stage's stocks unless you give `--stocks`.
 - `record ... --driver cpu`: the same for a single recording.
+  - A CPU-driven recording is replayed once without the CPU before it is saved, because replays never run the CPU. If the two differ, the bench says "the CPU driver changed the sim" (the CPU writes into data the sim reads, which is worth fixing) and keeps the replay's hashes, so `verify` doesn't report a change that isn't one.
+  - When a hunt's errors come from the CPU's own code, a replay won't raise them; the hunt prints the command that plays that match again.
+- `data`: checks the game's data files without playing. The adapter's `data_rules()` lists the files and what to check: keys the sim reads (every hitbox needs its shape and size), numbers with a decimal part that the loader would cut, and `combo_next` names that point at moves that don't exist.
 - `at NAME --tick 2228`: replays a recording up to that tick and shows each player's action, move, form and position for the ticks before and after, plus any error raised in it. Add `--keys a,b,c` to pick the fields.
 
-Any script error raised during a bench run counts as a failure and is listed with its tick and line.
+Options for every command:
+- `--hash full` compares the whole state (every key, in a fixed order) instead of the game's own checksum. When `check` or `rollback` then finds a difference that the game's checksum doesn't, it says so: online play wouldn't notice that desync. Run `suite --hash full` now and then to confirm the checksum covers the state. A recording keeps the kind of hash it was made with, and `verify` always uses that.
+- `--json FILE` writes the results as JSON as well (each recording's verify, check, rollback and errors; hunt crashes with the `at` command to replay them; move coverage; data problems).
+- `--out FILE` writes the report as Markdown.
+
+Any script error raised during a bench run counts as a failure and is listed with its tick and line. The error log keeps the first 5,000; past that, the report says how many more there were.
 Recordings are never overwritten. Keep a small library covering every character and stage: one recording only proves the moves it happens to use.
 
 `bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions.
 
 ## Tests
 
-`godot --headless --path CodeMapApp --script res://tests/scan_test.gd` scans `tests/fixture`, a tiny game with one example of everything the scanner should and should not flag, and prints PASS or FAIL. Run it after changing `scan.gd`.
+- `godot --headless --path CodeMapApp --script res://tests/scan_test.gd` scans `tests/fixture`, a tiny game with one example of everything the scanner should and should not flag, and prints PASS or FAIL. Run it after changing `scan.gd`.
+- `GODOT=/path/to/godot sh CodeMapApp/tests/bench_test.sh` runs the bench on `tests/bench_fixture`, a toy game with planted faults (a key its checksum skips, a CPU that writes into the data, a data file with mistakes), and prints PASS or FAIL. Run it after changing `willow_bench.gd`.
 
 ## Not built yet
 

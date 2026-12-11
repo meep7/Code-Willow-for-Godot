@@ -12,3 +12,7 @@ func _draw_hud() -> void:
 
 func _on_button() -> void:
 	thing = 2
+	Events.fire("pressed")
+
+func _later() -> void:
+	call("_on_button")  #@calls _on_button, helper.open
