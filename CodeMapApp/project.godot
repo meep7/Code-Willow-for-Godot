@@ -1,0 +1,11 @@
+config_version=5
+
+[application]
+
+config/name="Godot Willow"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=1100
+window/size/viewport_height=700

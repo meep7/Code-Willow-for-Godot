@@ -1,0 +1,283 @@
+extends Control
+## Code Map app: receives data from the game's CodeMap recorder and draws planes and arrows.
+
+const PORT := 47800
+var server := TCPServer.new()
+var peer: StreamPeerTCP
+var buf := PackedByteArray()
+var data := {"planes": {}, "arrows": {}, "plane": "", "root": ""}
+var selected := ""
+const XRay := preload("res://xray.gd")
+const BEFORE := "user://before.json"
+var before := {}
+var xray: Control
+var board_scroll: ScrollContainer
+var xray_scroll: ScrollContainer
+var open_keys := {}
+var status: Label
+var board: HBoxContainer
+var details: RichTextLabel
+
+func _ready() -> void:
+	var root := VBoxContainer.new()
+	root.set_anchors_and_offsets_preset(PRESET_FULL_RECT, PRESET_MODE_MINSIZE, 10)
+	add_child(root)
+	var bar := HBoxContainer.new()
+	root.add_child(bar)
+	var detail := CheckButton.new()
+	detail.text = "Record every caller"
+	detail.toggled.connect(func(on): _send("detail" if on else "normal"))
+	bar.add_child(detail)
+	var reset := Button.new()
+	reset.text = "Reset data"
+	reset.pressed.connect(func(): _send("reset"))
+	bar.add_child(reset)
+	var log_button := Button.new()
+	log_button.text = "Route and freezes"
+	log_button.pressed.connect(func():
+		selected = ""
+		_show_log())
+	bar.add_child(log_button)
+	var view := CheckButton.new()
+	view.text = "X-ray"
+	view.toggled.connect(func(on):
+		xray_scroll.visible = on
+		board_scroll.visible = not on)
+	bar.add_child(view)
+	var keep := Button.new()
+	keep.text = "Save as Before"
+	keep.pressed.connect(_save_before)
+	bar.add_child(keep)
+	var drop := Button.new()
+	drop.text = "Clear Before"
+	drop.pressed.connect(func():
+		before = {}
+		DirAccess.remove_absolute(BEFORE)
+		_draw_board())
+	bar.add_child(drop)
+	status = Label.new()
+	bar.add_child(status)
+	var split := VSplitContainer.new()
+	split.size_flags_vertical = SIZE_EXPAND_FILL
+	root.add_child(split)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size.y = 300
+	split.add_child(scroll)
+	board_scroll = scroll
+	xray_scroll = ScrollContainer.new()
+	xray_scroll.custom_minimum_size.y = 300
+	xray_scroll.visible = false
+	split.add_child(xray_scroll)
+	split.move_child(xray_scroll, 1)
+	xray = XRay.new()
+	xray_scroll.add_child(xray)
+	board = HBoxContainer.new()
+	board.size_flags_vertical = SIZE_EXPAND_FILL
+	scroll.add_child(board)
+	details = RichTextLabel.new()
+	details.selection_enabled = true
+	split.add_child(details)
+	if FileAccess.file_exists(BEFORE):
+		var saved = JSON.parse_string(FileAccess.get_file_as_string(BEFORE))
+		if saved is Dictionary:
+			before = saved
+	var err := server.listen(PORT, "127.0.0.1")
+	status.text = "Waiting for the game..." if err == OK else "Port %d is busy. Is the app already open?" % PORT
+
+func _send(c: String) -> void:
+	if peer and peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+		peer.put_data((c + "\n").to_utf8_buffer())
+
+func _process(_delta: float) -> void:
+	if server.is_connection_available():
+		peer = server.take_connection()
+		buf.clear()
+		status.text = "Game connected"
+	if peer == null:
+		return
+	peer.poll()
+	if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		peer = null
+		status.text = "Game closed. Last data is still shown."
+		return
+	var n := peer.get_available_bytes()
+	if n <= 0:
+		return
+	buf.append_array(peer.get_data(n)[1])
+	var end := buf.rfind(10)
+	if end < 0:
+		return
+	var lines := buf.slice(0, end).get_string_from_utf8().split("\n")
+	buf = buf.slice(end + 1)
+	var msg = JSON.parse_string(lines[-1])  # only the newest snapshot matters
+	if msg is Dictionary and msg.has("arrows") and msg.has("planes"):
+		data = msg
+		_draw_board()
+
+func _color(a: Dictionary) -> Color:
+	if a.timed == 0:
+		return Color.GRAY
+	var share: float = a.max_usec / 16667.0
+	return Color("6bd58b") if share < 0.1 else Color("ffd24a") if share < 0.4 else Color("ff6b6b")
+
+func _draw_board() -> void:
+	for c in board.get_children():
+		board.remove_child(c)
+		c.queue_free()
+	var names: Array = data.planes.keys()
+	for a in data.arrows.values():
+		if not a.from in names:
+			names.append(a.from)
+	var depth := _depths(names)
+	names.sort_custom(func(x, y): return depth.get(x, 99) < depth.get(y, 99))
+	if names.size() > 1 and not data.arrows.values().any(func(a): return a.from == "start"):
+		names.erase("start")
+	for p in names:
+		var panel := PanelContainer.new()
+		panel.custom_minimum_size.x = 260
+		board.add_child(panel)
+		var col := VBoxContainer.new()
+		panel.add_child(col)
+		var title := Label.new()
+		title.text = str(p) + ("   (you are here)" if p == data.plane else "")
+		title.add_theme_font_size_override("font_size", 22)
+		col.add_child(title)
+		if data.planes.has(p):
+			var s: Dictionary = data.planes[p]
+			var info := Label.new()
+			info.text = "avg frame %.1f ms, worst %.1f ms\nslow frames: %d" % [s.total_usec / s.frames / 1000.0, s.max_usec / 1000.0, s.over_budget]
+			var old: Dictionary = before.get("planes", {}).get(p, {})
+			if old.get("frames", 0) > 0 and s.frames > 0:
+				info.text += "\nbefore: avg %.1f ms, worst %.1f ms" % [old.total_usec / old.frames / 1000.0, old.max_usec / 1000.0]
+			col.add_child(info)
+		var keys := VBoxContainer.new()
+		keys.visible = open_keys.get(p, false)
+		var key_count := 0
+		for id in data.arrows:
+			var a: Dictionary = data.arrows[id]
+			if a.from != p:
+				continue
+			var b := Button.new()
+			var shape := "●"
+			if a.to != "":
+				shape = "▲" if depth.get(a.to, 99) < depth.get(a.from, 99) else "▼" if depth.get(a.to, 99) == depth.get(a.from, 99) + 1 else "◆"
+			b.text = "%s %s%s  x%d" % [shape, a.get("label", id), ("  > " + a.to) if a.to != "" else "", a.count]
+			b.text += _change(id, a)
+			b.add_theme_color_override("font_color", _color(a))
+			b.pressed.connect(func():
+				selected = id
+				_show_details())
+			if str(a.get("label", "")).begins_with("key "):
+				keys.add_child(b)
+				key_count += 1
+			else:
+				col.add_child(b)
+		for option in data.planes.get(p, {}).get("options", []):
+			if not data.arrows.has(str(p) + ": " + option):
+				var unused := Label.new()
+				unused.text = "○ %s  (not tried)" % option
+				unused.modulate.a = 0.5
+				col.add_child(unused)
+		if key_count > 0:
+			var fold := Button.new()
+			fold.text = "Keys pressed here (%d)" % key_count
+			fold.pressed.connect(func():
+				keys.visible = not keys.visible
+				open_keys[p] = keys.visible)
+			col.add_child(fold)
+		col.add_child(keys)
+	xray.show_data(data, names, depth)
+	_show_details()
+
+func _save_before() -> void:
+	before = data.duplicate(true)
+	var f := FileAccess.open(BEFORE, FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify(before))
+	_draw_board()
+
+# Average cost now against the saved run. Under 0.5 ms is treated as noise.
+func _change(id: String, a: Dictionary) -> String:
+	var old: Dictionary = before.get("arrows", {}).get(id, {})
+	if old.get("timed", 0) == 0 or a.timed == 0:
+		return ""
+	var diff: float = (a.total_usec / a.timed - old.total_usec / old.timed) / 1000.0
+	if absf(diff) < 0.5:
+		return "   same"
+	return "   %.1f ms %s" % [absf(diff), "slower" if diff > 0 else "faster"]
+
+func _depths(names: Array) -> Dictionary:
+	var depth := {}
+	var order := names.duplicate()
+	if data.get("home", "") in order:  # depth is measured from the main menu
+		order.erase(data.home)
+		order.push_front(data.home)
+	for start in order:
+		if depth.has(start):
+			continue
+		depth[start] = 0
+		var queue := [start]
+		while not queue.is_empty():
+			var at = queue.pop_front()
+			for a in data.arrows.values():
+				if a.from == at and a.to != "" and not depth.has(a.to):
+					depth[a.to] = depth[at] + 1
+					queue.append(a.to)
+	return depth
+
+func _show_log() -> void:
+	var t := "FREEZES (over 100 ms)\n"
+	for h in data.get("hitches", []):
+		t += "  %d ms on %s, after %s\n" % [h.ms, h.plane, h.after]
+	t += "\nYOUR ROUTE (newest first)\n"
+	var route: Array = data.get("route", []).duplicate()
+	route.reverse()
+	for r in route:
+		t += "  %s%s\n" % [r.id, "   %.1f ms" % (r.usec / 1000.0) if r.usec >= 0 else ""]
+	details.text = t
+
+func _show_details() -> void:
+	if not data.arrows.has(selected):
+		_show_log()
+		return
+	var a: Dictionary = data.arrows[selected]
+	var t := "%s    taken %d times\n" % [selected, a.count]
+	if a.timed > 0:
+		t += "average %.3f ms, worst %.3f ms\n" % [a.total_usec / a.timed / 1000.0, a.max_usec / 1000.0]
+	for key in a.callers:
+		t += "\n" + _code(key)
+	if t != details.text:  # leave the scroll position alone when nothing changed
+		details.text = t
+
+# key looks like res://scripts/game.gd:120:_toggle_pause
+func _code(key: String) -> String:
+	var parts := key.rsplit(":", true, 2)
+	if parts.size() < 3:
+		return key + "\n"
+	var path := parts[0]
+	var line := int(parts[1])
+	var extra := parts[2].split("|")
+	var out := "%s  %s\n" % [extra[0], path]
+	if ".." in path or not path.ends_with(".gd"):
+		return out
+	var file := FileAccess.open(str(data.root).path_join(path.trim_prefix("res://")), FileAccess.READ)
+	if file == null:
+		return out
+	var src := file.get_as_text().split("\n")
+	if line == 0:  # button hook: find the function, or the button's text for inline code
+		var want := "func %s(" % extra[0]
+		var text := '"%s"' % extra[-1]
+		for i in src.size():
+			if want in src[i]:
+				line = i + 1
+				break
+			if line == 0 and text in src[i]:
+				line = i + 1
+		if line == 0:
+			return out
+	var first := clampi(line - 1, 0, src.size() - 1)
+	while first > 0 and not (src[first].begins_with("func ") or src[first].begins_with("static func ")):
+		first -= 1
+	for i in range(first, mini(src.size(), line + 6)):
+		out += "%s %4d  %s\n" % [">" if i + 1 == line else " ", i + 1, src[i]]
+	return out
