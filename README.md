@@ -1,0 +1,60 @@
+# Code Willow for Godot
+
+Tools for keeping a rollback fighting game (built for Purgatory) fast and deterministic.
+Needs Godot 4.5 or newer (tested on 4.7.2). Script-error capture uses Godot's `Logger`, which arrived in 4.5.
+
+## The three parts
+
+| Part | What it does | Where |
+|---|---|---|
+| App | Live map of the game's screens, buttons and frame times; X-ray; Before/after; **Code flags** panel; recorder cost; script errors | `CodeMapApp/` (open and run in Godot) |
+| Scan | Reads every `.gd` file and ranks rollback risks and code worth cleaning up | `CodeMapApp/cli/willow_scan.gd` |
+| Bench | Records matches and replays them to prove a change didn't alter behaviour, break determinism or rollback, or slow the sim; hunts for crashes | `CodeMapApp/cli/willow_bench.gd` |
+
+## Recorder (goes in the game)
+
+Copy `recorder/codemap.gd` and `recorder/codemap_errors.gd` into the game (same folder) and add `codemap.gd` as an Autoload named `CodeMap`.
+It is the game's existing recorder plus two things: it measures its own cost (shown in the app's top bar, red above 0.5 ms a frame) and sends the game's script errors with the screen and the action before each (shown under **Route and freezes**). It does nothing in release exports.
+
+## Scan
+
+```
+godot --headless --path CodeMapApp --script res://cli/willow_scan.gd -- --project /path/to/game --out scan.md --json scan.json
+```
+
+Next time, add `--compare scan.json` to mark each flag new, worse or better and list the fixed ones; `--fail-on-new` exits with code 2 when a new rollback risk appears.
+
+What it flags, most important first (severity x how often it runs x how many callers):
+- **Rollback risks** in sim code (everything reachable from `Sim.step`, plus `scripts/sim/`): floats, unseeded randomness, time/OS/delta, engine side effects, variables written outside the state, writes to character or stage data, sim state written from outside the sim, iteration over `keys()`.
+- **Structure**: state keys written by 4+ functions, complex functions (cyclomatic 21+), nesting 5+, duplicated blocks of 8+ lines, files that call each other.
+
+Silence a flag you've checked with `#@ok KIND` (for example `#@ok constdata`) on the line or the `func` line.
+Change the entry point with `--root Class.method` and the sim folder with `--sim-dir`.
+
+The app's **Code flags** button runs the same scan on the folder the game reports (or one you choose) and keeps a baseline for comparing.
+
+## Bench
+
+Run it inside the game's project, giving the tool's full path:
+
+```
+godot --headless --path /path/to/game --script /full/path/CodeMapApp/cli/willow_bench.gd -- COMMAND [options] [--dir DIR]
+```
+
+- `record --p1 alex --p2 shrike --stage flat --ticks 3600 --seed 1`: makes a recording from seeded inputs (inputs plus a state hash for every tick).
+- `import --file user://replays/x.json`: turns one of the game's own replays into a recording.
+- `suite`: verify + check + rollback on every recording. The one command to run before a commit. Exit code 1 on any failure.
+  - `verify`: replays and compares every tick's hash. Reports "behaviour changed at tick N".
+  - `check`: plays each recording twice (fresh data, then data the first run already used) and compares tick by tick, so leftovers between matches show up.
+  - `rollback`: every 5 ticks goes back 8, re-simulates with wrong guesses then the real inputs, and compares.
+- `bench --save before`, then after a change `bench --against before`: median time per tick over 7 runs. It only says faster or slower when the difference is bigger than the run-to-run noise; otherwise "inconclusive".
+- `hunt --p1 char2 --p2 alex,clark --seeds 1-50 --ticks 7200`: plays many matches and keeps the ones that raised script errors as recordings, with the tick and the line.
+
+Any script error raised during a bench run counts as a failure and is listed with its tick and line.
+Recordings are never overwritten. Keep a small library covering every character and stage: one recording only proves the moves it happens to use.
+
+`bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions.
+
+## Not built yet
+
+From the design notes: the snapshot progress view, the reference-recordings library manager in the app, and running the bench from the app (it is command-line only for now). The scan reads the code as text rather than through Godot's parser, so unusual formatting can hide a write; the bench is the safety net for that.

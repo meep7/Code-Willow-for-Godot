@@ -8,6 +8,7 @@ var buf := PackedByteArray()
 var data := {"planes": {}, "arrows": {}, "plane": "", "root": ""}
 var selected := ""
 const XRay := preload("res://xray.gd")
+const Flags := preload("res://flags_view.gd")
 const BEFORE := "user://before.json"
 var before := {}
 var xray: Control
@@ -17,6 +18,8 @@ var open_keys := {}
 var status: Label
 var board: HBoxContainer
 var details: RichTextLabel
+var flags_view: Control
+var overhead: Label
 
 func _ready() -> void:
 	var root := VBoxContainer.new()
@@ -55,8 +58,22 @@ func _ready() -> void:
 		DirAccess.remove_absolute(BEFORE)
 		_draw_board())
 	bar.add_child(drop)
+	var flags_button := CheckButton.new()
+	flags_button.text = "Code flags"
+	flags_button.tooltip_text = "Rollback risks and code worth cleaning up, ranked (scans the game's .gd files)"
+	flags_button.toggled.connect(func(on):
+		flags_view.visible = on
+		board_scroll.visible = not on and not view.button_pressed
+		xray_scroll.visible = not on and view.button_pressed
+		if on:
+			flags_view.opened(str(data.get("root", ""))))
+	bar.add_child(flags_button)
 	status = Label.new()
 	bar.add_child(status)
+	overhead = Label.new()
+	overhead.tooltip_text = "What the recorder itself costs the game, so its numbers can be trusted"
+	overhead.modulate = Color(0.75, 0.8, 0.9)
+	bar.add_child(overhead)
 	var split := VSplitContainer.new()
 	split.size_flags_vertical = SIZE_EXPAND_FILL
 	root.add_child(split)
@@ -77,6 +94,12 @@ func _ready() -> void:
 	details = RichTextLabel.new()
 	details.selection_enabled = true
 	split.add_child(details)
+	flags_view = Flags.new()
+	flags_view.visible = false
+	flags_view.custom_minimum_size.y = 300
+	flags_view.show_text = func(t: String): details.text = t
+	split.add_child(flags_view)
+	split.move_child(flags_view, 2)
 	if FileAccess.file_exists(BEFORE):
 		var saved = JSON.parse_string(FileAccess.get_file_as_string(BEFORE))
 		if saved is Dictionary:
@@ -112,7 +135,18 @@ func _process(_delta: float) -> void:
 	var msg = JSON.parse_string(lines[-1])  # only the newest snapshot matters
 	if msg is Dictionary and msg.has("arrows") and msg.has("planes"):
 		data = msg
+		_show_overhead()
 		_draw_board()
+
+# Sent by recorders from this repo (recorder/codemap.gd); older recorders send nothing and the label stays empty.
+func _show_overhead() -> void:
+	var o: Dictionary = data.get("overhead", {})
+	if o.is_empty():
+		overhead.text = ""
+		return
+	overhead.text = "Willow cost: %.3f ms/frame avg, %.2f ms worst, %.1f KB/s sent" % [o.get("avg_ms", 0.0), o.get("max_ms", 0.0), o.get("kb_per_s", 0.0)]
+	overhead.modulate = Color(1, 0.6, 0.5) if float(o.get("avg_ms", 0.0)) > 0.5 else Color(0.75, 0.8, 0.9)
+
 
 func _color(a: Dictionary) -> Color:
 	if a.timed == 0:
@@ -226,7 +260,14 @@ func _depths(names: Array) -> Dictionary:
 	return depth
 
 func _show_log() -> void:
-	var t := "FREEZES (over 100 ms)\n"
+	var t := ""
+	var errs: Array = data.get("errors", [])
+	if not errs.is_empty():
+		t += "SCRIPT ERRORS (newest last)\n"
+		for e in errs:
+			t += "  %s  at %s, on %s after %s%s\n" % [e.msg, e.at, e.plane, e.after, "  (x%d)" % e.count if int(e.get("count", 1)) > 1 else ""]
+		t += "\n"
+	t += "FREEZES (over 100 ms)\n"
 	for h in data.get("hitches", []):
 		t += "  %d ms on %s, after %s\n" % [h.ms, h.plane, h.after]
 	t += "\nYOUR ROUTE (newest first)\n"
@@ -237,6 +278,8 @@ func _show_log() -> void:
 	details.text = t
 
 func _show_details() -> void:
+	if flags_view.visible:  # the flags panel owns the details pane while it is open
+		return
 	if not data.arrows.has(selected):
 		_show_log()
 		return
