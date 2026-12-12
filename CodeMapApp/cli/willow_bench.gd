@@ -14,7 +14,20 @@ extends SceneTree
 ##   hunt     look for crashes: play many seeds and keep only the matches that raise script errors, as recordings
 ##            --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200 [--driver cpu] [--stocks N]
 ##            Seeds walk through every P1, then every P2; the stage changes every seed. Ends with which moves each character never used.
-##   suite    verify + check + rollback on every recording: the one command to run before a commit (exit code 1 on any failure)
+##            A CPU hunt plays each match to its end (--ticks caps it: 18000 for the CPU, 7200 for random keys).
+##            --keep adds each crash the CPU found to hunts.cfg, so suite reruns it from then on.
+##   suite    verify + check + rollback on every recording, then the CPU regression seeds in hunts.cfg: the one command
+##            to run before a commit (exit code 1 on any failure). --no-seeds skips the seeds; --with-tests BASE also runs
+##            the game's tests against a saved baseline (see tests).
+##   seeds    rerun only the CPU regression seeds in hunts.cfg. A recording replays inputs and never runs the CPU, so it
+##            can't catch a crash in the CPU's own code; a seed replays the whole CPU match instead.
+##   accept   keep the current behaviour of named recordings as their new reference: replays the same inputs twice, and
+##            if both runs agree and raise no script errors, saves the new hashes and notes the change in the file
+##            NAME [NAME...] [--reason TEXT]. Never runs without names.
+##   tests    run the game's own tests (res://tests/test_*.gd, each in its own Godot process) with a time limit and
+##            report pass, fail or timeout. --save NAME keeps the results; --against NAME reports only what changed
+##            from pass to fail or fail to pass, and fails only on new failures. --limit SECONDS (180) --jobs N (2)
+##            --match "test_cpu*" picks some tests.
 ##   at       replay one recording up to a tick and show each player's state just before and after it, to see why it broke
 ##            NAME --tick 2228 [--keys action,move,form] [--before 3]
 ##   data     check the game's data files without playing: keys the sim needs, numbers the loader would cut, and names
@@ -64,7 +77,7 @@ var A                  # the game adapter
 var errlog := ErrLog.new()
 var dir := "res://tests/willow"
 var hash_mode := "game"  # "game": the game's checksum; "full": every key of the state
-var results := {"recordings": {}, "recorded": [], "hunt": {}, "coverage": {}}  # what --json writes
+var results := {"recordings": {}, "recorded": [], "hunt": {}, "coverage": {}, "seeds": [], "tests": {}}  # what --json writes
 var opts := {}
 var names: Array = []
 var report := ""
@@ -134,6 +147,9 @@ func _init() -> void:
 		"list": _list()
 		"data": _data()
 		"at": _at()
+		"seeds": _run_seeds()
+		"accept": _accept()
+		"tests": _tests(opts.get("against", ""))
 		_:
 			_usage()
 			failures += 1
@@ -168,7 +184,8 @@ func _write_json(cmd: String) -> void:
 	var d := {"willow_bench": 1, "command": cmd, "game": A.NAME, "created": Time.get_datetime_string_from_system(false, true),
 		"engine": Engine.get_version_info().string, "dir": dir, "hash": hash_mode, "failures": failures,
 		"dropped_errors": errlog.dropped, "recordings": results.recordings.values(), "recorded": results.recorded,
-		"hunt": results.hunt, "coverage": results.coverage, "data": results.get("data", {})}
+		"hunt": results.hunt, "coverage": results.coverage, "data": results.get("data", {}), "seeds": results.seeds,
+		"tests": results.tests}
 	var f := FileAccess.open(opts.json, FileAccess.WRITE)
 	if f == null:
 		printerr("willow bench: cannot write " + str(opts.json))
@@ -209,7 +226,7 @@ func _canon(v: Variant) -> Variant:
 
 
 func _usage() -> void:
-	print("usage: godot --headless --path GAME --script .../willow_bench.gd -- record|import|verify|check|rollback|bench|suite|list [names] [--options]")
+	print("usage: godot --headless --path GAME --script .../willow_bench.gd -- record|import|verify|check|rollback|bench|suite|seeds|accept|tests|hunt|at|data|list [names] [--options]")
 
 
 func _out(t: String) -> void:
@@ -260,7 +277,7 @@ func _load(name: String) -> Dictionary:
 
 
 ## Saves a new recording; never replaces an existing file.
-func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: String, mode: String = "") -> String:
+func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: String, mode: String = "", extra: Dictionary = {}) -> String:
 	name = name.validate_filename()
 	var final := name
 	var n := 2
@@ -279,11 +296,11 @@ func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: 
 			run.append(int(inputs[p][t]))
 		runs.append(run)
 		t = j
-	# JSON numbers are doubles: a hash past 2^53 would come back changed, and every verify would fail at tick 0.
-	var safe := hashes.map(func(h): return h if absi(int(h)) < (1 << 53) else str(h))
+	var safe := _safe(hashes)
 	var d := {"willow_recording": 1, "game": A.NAME, "name": final, "created": Time.get_datetime_string_from_system(false, true),
 		"setup": setup, "players": inputs.size(), "ticks": ticks, "runs": runs, "hashes": safe, "note": note,
 		"hash": mode if mode != "" else hash_mode}
+	d.merge(extra)
 	var f := FileAccess.open(_abs(_rec_path(final)), FileAccess.WRITE)
 	if f == null:
 		_out("- **Could not save %s**: %s" % [final, error_string(FileAccess.get_open_error())])
@@ -293,6 +310,11 @@ func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: 
 	f.close()
 	results.recorded.append({"recording": final, "setup": setup, "ticks": ticks, "note": note})
 	return final
+
+
+## JSON numbers are doubles: a hash past 2^53 would come back changed, and every verify would fail at tick 0.
+func _safe(hashes: Variant) -> Array:
+	return Array(hashes).map(func(h): return h if absi(int(h)) < (1 << 53) else str(h))
 
 
 func _same_inputs(inputs: Array, a: int, b: int) -> bool:
@@ -405,8 +427,12 @@ func _hunt() -> void:
 	var range_txt: String = opts.get("seeds", "1-20")
 	var lo := int(range_txt.get_slice("-", 0))
 	var hi := int(range_txt.get_slice("-", 1)) if "-" in range_txt else lo
-	var ticks := int(opts.get("ticks", "7200"))
+	var ticks := int(opts.get("ticks", "7200" if driver == "random" else "18000"))
 	var hold := int(opts.get("hold", "6"))
+	var skill := str(opts.get("skill", "0.8"))
+	var longest := [0, -1]  # ticks, seed
+	var capped := 0          # matches still going when --ticks ran out
+	var kept := 0
 	var found := 0
 	var played := 0
 	var total_ticks := 0
@@ -437,6 +463,10 @@ func _hunt() -> void:
 			return
 		played += 1
 		total_ticks += res.hashes.size()
+		if res.hashes.size() > longest[0]:
+			longest = [res.hashes.size(), sd]
+		if not A.finished(res.ctx):
+			capped += 1
 		for n in res.lost:
 			kos += int(n)
 		if errlog.entries.size() > mark:
@@ -446,21 +476,34 @@ func _hunt() -> void:
 			var note := "hunt (%s): raised script errors, seed %d" % [driver, sd]
 			if clean.differs >= 0:
 				note += "; the driver changed the sim from tick %d, so these are the hashes of a replay without it" % clean.differs
-			var name := _save("hunt_%s_vs_%s_%s%s_s%d" % [setup.p1, setup.p2, setup.stage, tag, sd], setup, res.inputs, Array(clean.hashes), note)
+			# the exact command that plays this match again, whatever lists the hunt was given
+			var command := "hunt --driver %s --p1 %s --p2 %s --stage %s --seeds %d-%d --ticks %d --stocks %d --hold %d%s" % [
+				driver, setup.p1, setup.p2, setup.stage, sd, sd, ticks, int(setup.stocks), hold, "" if driver == "random" else " --skill " + skill]
+			var name := _save("hunt_%s_vs_%s_%s%s_s%d" % [setup.p1, setup.p2, setup.stage, tag, sd], setup, res.inputs, Array(clean.hashes), note, "",
+				{"command": command, "driver": driver, "seed": sd})
 			found += 1
 			var e := _errors_since(mark, name)
 			_out(e)
 			if clean.differs >= 0:
 				_out(_driver_text(name, clean.differs))
 			if driver != "random" and clean.errors == 0:
-				_out("  The errors came from the CPU's own code, so a replay (verify, suite) won't raise them. To see them again: `hunt --driver %s --p1 %s --p2 %s --stage %s --seeds %d-%d`." % [driver, setup.p1, setup.p2, setup.stage, sd, sd])
+				_out("  The errors came from the CPU's own code, so a replay (verify, suite) won't raise them. To see them again: `%s`. Add it to hunts.cfg (hunt --keep) so suite reruns it." % command)
+			if driver != "random" and opts.has("keep"):
+				if _keep_seed(name, setup, sd, driver, ticks, hold, float(skill), "%s (%s)" % [errs[0].msg, errs[0].at]):
+					kept += 1
 			crashes.append({"recording": name, "seed": sd, "setup": setup, "errors": errs.size(), "first_tick": int(errs[0].tick),
 				"first": "%s (%s)" % [errs[0].msg, errs[0].at], "chain": errs[0].chain, "driver_changed_sim_at": clean.differs,
-				"replay_errors": clean.errors,
+				"replay_errors": clean.errors, "command": command,
 				"at": "at %s --tick %d" % [name, int(errs[0].tick)]})
 	_out("Hunted %d matches (%s, %d ticks in all, %d stocks taken) in %.0f s; %d raised script errors and were kept as recordings." % [
 		played, driver, total_ticks, kos, (Time.get_ticks_msec() - t0) / 1000.0, found])
-	results.hunt = {"driver": driver, "seeds": range_txt, "played": played, "ticks": total_ticks, "stocks_taken": kos, "found": found, "crashes": crashes}
+	if played > 0:
+		_out("Longest match: %d ticks (seed %d). %s" % [longest[0], longest[1],
+			"Every match ended before the %d-tick cap." % ticks if capped == 0 else "%d matches were still going at the %d-tick cap; raise --ticks to play them out." % [capped, ticks]])
+	if kept > 0:
+		_out("Added %d CPU crashes to %s, so suite reruns them." % [kept, _seeds_path()])
+	results.hunt = {"driver": driver, "seeds": range_txt, "played": played, "ticks": total_ticks, "stocks_taken": kos, "found": found, "crashes": crashes,
+		"longest": {"ticks": longest[0], "seed": longest[1]}, "capped": capped, "tick_cap": ticks}
 	_out_coverage(cover)
 
 
@@ -660,7 +703,7 @@ func _verify(d: Dictionary) -> bool:
 	r.ticks = ref.size()
 	for t in mini(now.size(), ref.size()):
 		if now[t] != int(ref[t]):
-			_out("- **%s: behaviour changed** at tick %d of %d (inputs then: %s). Intended? Keep this as the new reference by recording again." % [d.name, t, ref.size(), _inputs_text(d.inputs, t)])
+			_out("- **%s: behaviour changed** at tick %d of %d (inputs then: %s). Intended? Keep it as the new reference with `accept %s --reason \"...\"`." % [d.name, t, ref.size(), _inputs_text(d.inputs, t), d.name])
 			failures += 1
 			r.verify = {"ok": false, "tick": t}
 			return false
@@ -838,6 +881,284 @@ func _suite() -> void:
 		rows += "| %s | %s | %s | %s | %s |\n" % [n, "unchanged" if v else "CHANGED", "ok" if c else "FAIL", "ok" if r else "FAIL", "none" if e == "" else "%d" % (errlog.entries.size() - mark)]
 	report = save_report + "| Recording | Behaviour | Determinism | Rollback | Script errors |\n|---|---|---|---|---|\n" + rows + "\n" + report.substr(save_report.length())
 	print("\n" + rows)
+	if not opts.has("no-seeds"):
+		_run_seeds()
+	if opts.has("with-tests"):
+		_tests(str(opts["with-tests"]))
+
+
+# --- seeds: CPU regression matches ---------------------------------------------------
+
+## hunts.cfg sits next to the recordings. One section per seed; every key is what `hunt` needs to play that match again:
+##   [s13_char2_vs_char2_shallow]
+##   p1="char2" p2="char2" stage="shallow" seed=13 driver="cpu" ticks=18000 stocks=-1 hold=6 skill=0.8 why="..."
+func _seeds_path() -> String:
+	return dir.path_join("hunts.cfg")
+
+
+## Adds one CPU crash to hunts.cfg. Returns false when that match is already there.
+func _keep_seed(rec: String, setup: Dictionary, sd: int, driver: String, ticks: int, hold: int, skill: float, why: String) -> bool:
+	var cf := ConfigFile.new()
+	cf.load(_abs(_seeds_path()))  # a missing file just means no seeds yet
+	var sec := ("s%d_%s_vs_%s_%s" % [sd, setup.p1, setup.p2, setup.stage]).validate_filename()
+	if driver != "cpu":
+		sec += "_" + driver
+	if cf.has_section(sec):
+		return false
+	for kv in [["p1", setup.p1], ["p2", setup.p2], ["stage", setup.stage], ["seed", sd], ["driver", driver], ["ticks", ticks],
+			["stocks", int(setup.stocks)], ["hold", hold], ["skill", skill], ["recording", rec], ["why", why],
+			["added", Time.get_date_string_from_system()]]:
+		cf.set_value(sec, kv[0], kv[1])
+	return cf.save(_abs(_seeds_path())) == OK
+
+
+## Replays every CPU regression seed in hunts.cfg (or the named ones, for `seeds NAME`). A seed fails when its match
+## raises script errors again. A recording can't catch these: it replays inputs, and the crashes were in the CPU's code.
+func _run_seeds() -> void:
+	var path := _abs(_seeds_path())
+	var cf := ConfigFile.new()
+	if not FileAccess.file_exists(path) or cf.load(path) != OK:
+		_out("\nNo CPU regression seeds yet (%s). A CPU hunt with --keep adds each crash it finds." % _seeds_path())
+		return
+	var secs: Array = Array(cf.get_sections())
+	if not names.is_empty() and OS.get_cmdline_user_args()[0] == "seeds":
+		var missing := names.filter(func(n): return not secs.has(n))
+		for n in missing:
+			_out("- %s: no such seed in hunts.cfg" % n)
+			failures += 1
+		secs = secs.filter(func(s): return names.has(s))
+	if secs.is_empty():
+		return
+	var setups: Array = []
+	for s in secs:
+		var m: Dictionary = A.default_setup().duplicate()
+		m.p1 = cf.get_value(s, "p1", m.p1)
+		m.p2 = cf.get_value(s, "p2", m.p2)
+		m.stage = cf.get_value(s, "stage", m.stage)
+		m.stocks = int(cf.get_value(s, "stocks", -1))
+		setups.append(m)
+	if _bad_setups(setups):
+		return
+	var skill_was = opts.get("skill")
+	var rows := ""
+	var t0 := Time.get_ticks_msec()
+	for i in secs.size():
+		var s: String = secs[i]
+		var driver: String = cf.get_value(s, "driver", "cpu")
+		var ticks := int(cf.get_value(s, "ticks", 18000))
+		opts.skill = str(cf.get_value(s, "skill", 0.8))
+		errlog.where = "seed " + s
+		var mark: int = errlog.entries.size()
+		var res := _play_driven(setups[i], ticks, driver, int(cf.get_value(s, "seed", 1)), int(cf.get_value(s, "hold", 6)))
+		if res.is_empty():
+			break
+		var ended: bool = A.finished(res.ctx)
+		var errs: Array = errlog.entries.slice(mark)
+		var e := _errors_since(mark, s)  # counts the failure
+		if e != "":
+			_out(e)
+		rows += "| %s | %s vs %s, %s | %d%s | %s |\n" % [s, setups[i].p1, setups[i].p2, setups[i].stage, res.hashes.size(),
+			"" if ended else " (cap)", "none" if errs.is_empty() else "%d, first at tick %d" % [errs.size(), int(errs[0].tick)]]
+		results.seeds.append({"seed": s, "setup": setups[i], "ticks": res.hashes.size(), "ended": ended, "errors": errs.size(),
+			"first": "" if errs.is_empty() else "%s (%s)" % [errs[0].msg, errs[0].at], "why": cf.get_value(s, "why", "")})
+	if skill_was == null:
+		opts.erase("skill")
+	else:
+		opts.skill = skill_was
+	_out("\nCPU regression seeds (%d, %.0f s): each replays a whole CPU match that once raised script errors.\n\n| Seed | Match | Ticks | Script errors |\n|---|---|---|---|\n%s" % [
+		results.seeds.size(), (Time.get_ticks_msec() - t0) / 1000.0, rows])
+
+
+# --- accept: keep the new behaviour as the reference ----------------------------------
+
+## For a change that was meant: replays the recording's own inputs twice, and only if both runs agree and raise no
+## script errors, writes their hashes into the same file and adds a line to its history. Never runs without names.
+func _accept() -> void:
+	if names.is_empty():
+		_out("accept needs the names of the recordings to accept, e.g. `accept punch_ring_cpu --reason \"new dash speed\"`. It never accepts every recording at once.")
+		failures += 1
+		return
+	var reason: String = opts.get("reason", "")
+	for n in names:
+		var d := _load(n)
+		if d.is_empty():
+			_out("- %s: not found or unreadable" % n)
+			failures += 1
+			continue
+		errlog.where = n + " (accept)"
+		var mark: int = errlog.entries.size()
+		var a := _play(d.setup, d.inputs, {}, d.hash)
+		var b := _play(d.setup, d.inputs, {}, d.hash)
+		var e := _errors_since(mark, n)
+		if e != "":
+			_out(e)
+			_out("- **%s: not accepted**: the replay raised script errors, so the new behaviour may be a crash, not a change." % n)
+			continue
+		if a.hashes != b.hashes:
+			var t := 0
+			while t < a.hashes.size() and a.hashes[t] == b.hashes[t]:
+				t += 1
+			_out("- **%s: not accepted**: two replays of the same inputs differ at tick %d, so there is no one behaviour to keep. Run `check %s`." % [n, t, n])
+			failures += 1
+			continue
+		var ref: Array = d.hashes
+		var first := -1
+		for t in mini(a.hashes.size(), ref.size()):
+			if a.hashes[t] != int(ref[t]):
+				first = t
+				break
+		if first < 0 and a.hashes.size() == ref.size():
+			_out("- %s: unchanged, nothing to accept." % n)
+			continue
+		if first < 0:
+			first = mini(a.hashes.size(), ref.size())
+		var path := _abs(_rec_path(n))
+		var raw = JSON.parse_string(FileAccess.get_file_as_string(path))
+		raw.hashes = _safe(a.hashes)
+		var hist: Array = raw.get("history", [])
+		hist.append({"accepted": Time.get_datetime_string_from_system(false, true), "reason": reason, "first_changed_tick": first,
+			"ticks": ref.size()})
+		raw.history = hist
+		var f := FileAccess.open(path, FileAccess.WRITE)
+		if f == null:
+			_out("- **Could not save %s**: %s" % [n, error_string(FileAccess.get_open_error())])
+			failures += 1
+			continue
+		f.store_string(JSON.stringify(raw))
+		f.close()
+		_out("- %s: accepted. Behaviour now differs from tick %d of %d (inputs then: %s); the new hashes are the reference%s." % [
+			n, first, ref.size(), _inputs_text(d.inputs, mini(first, d.inputs[0].size() - 1)), "" if reason == "" else " (" + reason + ")"])
+		_res(n).accepted = {"first_changed_tick": first, "reason": reason}
+
+
+# --- tests: the game's own test scripts ----------------------------------------------
+
+func _tests_path(base: String) -> String:
+	return dir.path_join("test_baselines").path_join(base.validate_filename() + ".json")
+
+
+## Runs res://tests/test_*.gd, each in its own headless Godot, a few at a time. A test passes when it exits 0 and
+## prints no FAIL line and no script error; it times out after --limit seconds. With a baseline (--against), only
+## changes are reported and only new failures fail the run, so tests that already failed don't hide new ones.
+func _tests(against: String) -> void:
+	var limit := float(opts.get("limit", "180"))
+	var jobs := maxi(int(opts.get("jobs", "2")), 1)
+	var pattern: String = opts.get("match", "test_*.gd")
+	if not pattern.ends_with(".gd"):
+		pattern += ".gd"
+	var files: Array = []
+	var td := DirAccess.open(_abs("res://tests"))
+	if td:
+		for f in td.get_files():
+			if f.match(pattern) and f.begins_with("test_"):
+				files.append(f)
+	files.sort()
+	if files.is_empty():
+		_out("\nNo tests match res://tests/%s." % pattern)
+		failures += 1
+		return
+	var base := {}
+	if against != "":
+		var bp := _abs(_tests_path(against))
+		var bd = JSON.parse_string(FileAccess.get_file_as_string(bp)) if FileAccess.file_exists(bp) else null
+		if not (bd is Dictionary):
+			_out("\nNo saved test baseline %s (%s). Make one with `tests --save %s`." % [against, _tests_path(against), against])
+			failures += 1
+			return
+		base = bd.results
+	var exe := OS.get_executable_path()
+	var proj := ProjectSettings.globalize_path("res://")
+	var out := {}
+	var running: Array = []  # {file, pid, pipes, text, start}
+	var queue := files.duplicate()
+	var t0 := Time.get_ticks_msec()
+	_out("\nRunning %d game tests, %d at a time, %d s limit each..." % [files.size(), jobs, int(limit)])
+	while not queue.is_empty() or not running.is_empty():
+		while running.size() < jobs and not queue.is_empty():
+			var f: String = queue.pop_front()
+			var p := OS.execute_with_pipe(exe, ["--headless", "--path", proj, "--script", "res://tests/" + f], false)
+			if p.is_empty():
+				out[f] = {"outcome": "fail", "secs": 0.0, "why": "could not start Godot"}
+				continue
+			running.append({"file": f, "pid": p.pid, "pipes": [p.stdio, p.stderr], "text": "", "start": Time.get_ticks_msec()})
+		OS.delay_msec(40)
+		for r in running.duplicate():
+			for pipe in r.pipes:
+				var chunk: PackedByteArray = pipe.get_buffer(1 << 16)
+				if chunk.size() > 0 and r.text.length() < 400000:
+					r.text += chunk.get_string_from_utf8()
+			var secs: float = (Time.get_ticks_msec() - r.start) / 1000.0
+			if OS.is_process_running(r.pid):
+				if secs > limit:
+					OS.kill(r.pid)
+					out[r.file] = {"outcome": "timeout", "secs": snappedf(secs, 0.1), "why": "still running after %d s" % int(limit)}
+					running.erase(r)
+				continue
+			for pipe in r.pipes:
+				var rest: PackedByteArray = pipe.get_buffer(1 << 20)
+				r.text += rest.get_string_from_utf8()
+			var code: int = OS.get_process_exit_code(r.pid)
+			out[r.file] = _test_outcome(r.text, code, secs)
+			running.erase(r)
+	var counts := {"pass": 0, "fail": 0, "timeout": 0}
+	for f in out:
+		counts[out[f].outcome] += 1
+	var lines: Array = []
+	var newly_bad := 0
+	if against != "":
+		for f in files:
+			var now: String = out[f].outcome
+			var was: String = base[f].outcome if base.has(f) else ""
+			if was == now:
+				continue
+			if was == "":
+				lines.append("- %s: new test, %s%s" % [f, now, "" if now == "pass" else ": " + out[f].why])
+				if now != "pass":
+					newly_bad += 1
+			elif now == "pass":
+				lines.append("- %s: now passes (was %s)" % [f, was])
+			elif was == "pass":
+				lines.append("- **%s: now %s** (passed in %s): %s" % [f, "fails" if now == "fail" else "times out", against, out[f].why])
+				newly_bad += 1
+			else:
+				lines.append("- %s: was %s, now %s" % [f, was, now])
+		for f in base:
+			if not out.has(f) and pattern == "test_*.gd":
+				lines.append("- %s: in %s but no longer in res://tests" % [f, against])
+		failures += newly_bad
+		_out("Game tests: %d pass, %d fail, %d time out (%.0f s). Against %s: %s" % [counts.pass, counts.fail, counts.timeout,
+			(Time.get_ticks_msec() - t0) / 1000.0, against, "no changes." if lines.is_empty() else "%d changes, %d new failures." % [lines.size(), newly_bad]])
+	else:
+		for f in files:
+			if out[f].outcome != "pass":
+				lines.append("- **%s: %s**: %s" % [f, out[f].outcome, out[f].why])
+		_out("Game tests: %d pass, %d fail, %d time out (%.0f s)." % [counts.pass, counts.fail, counts.timeout, (Time.get_ticks_msec() - t0) / 1000.0])
+		if not opts.has("save"):
+			failures += counts.fail + counts.timeout
+	if not lines.is_empty():
+		_out("\n".join(lines))
+	results.tests = {"against": against, "counts": counts, "results": out, "changes": lines.size(), "new_failures": newly_bad}
+	if opts.has("save"):
+		var sp := _tests_path(str(opts.save))
+		DirAccess.make_dir_recursive_absolute(_abs(sp.get_base_dir()))
+		var f := FileAccess.open(_abs(sp), FileAccess.WRITE)
+		if f:
+			f.store_string(JSON.stringify({"saved": Time.get_datetime_string_from_system(false, true), "results": out}, "\t"))
+			f.close()
+			_out("Saved these results as test baseline %s (%s)." % [opts.save, sp])
+
+
+## pass, fail or timeout for one finished test, with the first line that explains a failure.
+func _test_outcome(text: String, code: int, secs: float) -> Dictionary:
+	var why := ""
+	for line in text.split("\n"):
+		var l := line.strip_edges()
+		if l.begins_with("FAIL") or l.begins_with("SCRIPT ERROR") or l.begins_with("Parse Error") or l.begins_with("ERROR: Failed to load script"):
+			why = l.substr(0, 200)
+			break
+	if why == "" and code != 0:
+		why = "exit code %d" % code
+	return {"outcome": "pass" if why == "" else "fail", "secs": snappedf(secs, 0.1), "why": why}
 
 
 # --- data: lint the game's data files ------------------------------------------------
