@@ -5,32 +5,31 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Willow report viewer</title>
 <meta name="claude:search" content="A report viewer for Code Willow, a testing tool for Godot games. Open Willow's scan and bench JSON files to see which recordings pass, which crashes a hunt found, the ranked code flags, a function's callers, callees and the state it touches, and which moves the CPU never used. It works like a test dashboard with a call graph browser and search.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@500;700&display=swap">
+<!-- system fonts only: the viewer loads nothing from the internet, so it works offline and on a locked-down machine -->
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#07130d);--ink:light-dark(#0b0b10,#e8f3ec);--soft:light-dark(#5b5d66,#9fb5a8);--line:light-dark(#e2e4e8,#1d3328);--mist:light-dark(#eafaf2,#0d2419);--green:#00a862;--bad:light-dark(#c4161c,#ff6b6b);--warn:light-dark(#a15c00,#f0b44c);--card:light-dark(#f6f7f8,#0b1c14)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 html{scroll-padding-top:72px}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
-h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;line-height:1.05;margin:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-weight:700;line-height:1.05;margin:0}
 h1{font-size:clamp(30px,5vw,48px)}h2{font-size:24px;margin:28px 0 12px}h3{font-size:18px;margin:18px 0 8px}
 .band{padding-block:clamp(20px,3vw,40px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
 .wrap{max-width:1240px;margin:0 auto}
 header.band{padding-block:14px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
 .top{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
-.brand{font:700 18px "Space Grotesk",sans-serif;margin-right:auto}
+.brand{font:700 18px "Space Grotesk",Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;margin-right:auto}
 nav{display:flex;flex-wrap:wrap;gap:4px}
 nav a{color:var(--ink);text-decoration:none;padding:10px 14px;border-radius:8px;font-weight:600;min-height:44px;display:inline-flex;align-items:center}
 nav a[aria-current=page]{background:var(--ink);color:var(--bg)}
-input[type=search]{font:16px Inter,sans-serif;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);width:min(320px,100%);min-height:44px}
-button,.btn{font:600 15px Inter,sans-serif;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer}
+input[type=search]{font:16px Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);width:min(320px,100%);min-height:44px}
+button,.btn{font:600 15px Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer}
 button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--green);outline-offset:2px}
-select{font:16px Inter,sans-serif;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);min-height:44px}
+select{font:16px Inter,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);min-height:44px}
 .hero{background:var(--green);color:#04150c}
 .hero .soft{color:#0a3b23}
 .figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:22px}
-.fig b{display:block;font:700 clamp(30px,4.5vw,44px)/1 "Space Grotesk",sans-serif}
+.fig b{display:block;font:700 clamp(30px,4.5vw,44px)/1 "Space Grotesk",Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .fig span{font-size:14px}
 .soft{color:var(--soft);font-size:14px}
 .drop{border:2px dashed var(--line);border-radius:12px;padding:16px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}

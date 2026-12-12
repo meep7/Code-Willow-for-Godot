@@ -7,10 +7,13 @@ const Sim := preload("res://toy_sim.gd")
 
 class Cpu extends RefCounted:
 	var n := 0
+	var sd := 0
 	func pick(ctx: Dictionary) -> int:
 		n += 1
 		if ctx.state.frame == 40:
 			ctx.data.boost = 1  # the planted fault: the CPU writes into data the sim reads
+		if sd == 6 and ctx.state.frame == 60:
+			push_error("toy cpu: seed 6")  # another: a crash in the CPU's own code (hunt seed 2's P2), which no replay raises
 		return n % 3
 
 
@@ -48,8 +51,10 @@ func state(ctx: Dictionary) -> Dictionary:
 func random_input(rng: RandomNumberGenerator, _player: int) -> int:
 	return rng.randi_range(0, 3)
 
-func cpu(_seed_v: int, _skill: float) -> Object:
-	return Cpu.new()
+func cpu(seed_v: int, _skill: float) -> Object:
+	var c := Cpu.new()
+	c.sd = seed_v
+	return c
 
 func cpu_input(drv: Object, ctx: Dictionary, _me: int) -> int:
 	return drv.pick(ctx)
