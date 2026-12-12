@@ -13,8 +13,12 @@ extends RefCounted
 ##     #@ok float: only used for the HUD
 ## (`#@ok all` silences every flag on that line; a flag on a function line covers the whole function.)
 ##
-## This is the text-scanner fallback named in the design. It reads calls by name, so dynamic calls
-## (call("name"), Callables built at run time) are not followed.
+## This is the text-scanner fallback named in the design. It reads calls by name. Calls it can't see
+## (call("name"), Callables built at run time, a variable of unknown type) can be named in a hint:
+##     #@calls Sim.step, res://scripts/ui/hud.gd:refresh, menu.open
+## on a line inside the calling function or the line above it. A target is Class.func, Autoload.func,
+## alias.func, path.gd:func, or file.func where file is a script's name without .gd. Autoloads from
+## project.godot are followed by name.
 
 const VERSION := 1
 
@@ -28,7 +32,14 @@ const DEFAULTS := {
 	"nest_min": 5,                  # blocks inside blocks
 	"dup_min_lines": 8,
 	"max_shared_flags": 40,         # shared-state flags are many in a one-Dictionary sim; keep the worst
+	# parameter names that hold character or stage data in sim functions (the constdata check); a game sets its own
+	"data_params": ["c", "chars", "stage", "base_stage", "cfg", "ch", "cdata", "char_data", "stage_data", "mv", "hb", "fc", "nc", "bc", "cv"],
 }
+# A game can set any of DEFAULTS in a willow.cfg file next to its project.godot, under [scan]:
+#   [scan]
+#   roots=["Sim.step"]
+#   data_params=["c", "stage"]
+# Options passed to scan() win over willow.cfg.
 
 const KIND_INFO := {
 	"float": {"title": "Float in sim code", "group": "determinism",
@@ -80,6 +91,9 @@ var root_dir := ""
 var files := {}        # rel path -> {lines, code, comment, class, funcs: [names], aliases}
 var funcs := {}        # fid "rel:name" -> info
 var by_class := {}     # class_name -> rel path
+var autoloads := {}    # autoload name -> rel path of its script
+var by_base := {}      # script file name without .gd -> rel path (only when the name is unique)
+var stats_hints := 0   # calls added by #@calls hints
 var flags: Array = []
 var stats := {}
 
@@ -100,13 +114,15 @@ func _init() -> void:
 		"engine": "\\bget_node(?:_or_null)?\\s*\\(|(?<![\\w\"])\\$[A-Za-z_\"]|\\bemit_signal\\s*\\(|\\.emit\\s*\\(|(?<![\\w.])load\\s*\\(|\\bResourceLoader\\s*\\.|\\bget_tree\\s*\\(|\\.connect\\s*\\(|\\bqueue_free\\s*\\(|\\badd_child\\s*\\(|\\bFileAccess\\s*\\.|\\bprint(?:_debug|err|t|_rich)?\\s*\\(|\\bpush_(?:error|warning)\\s*\\(",
 		"order": "^\\s*for\\s+\\w+\\s+in\\s+.*\\.(?:keys|values)\\s*\\(\\s*\\)\\s*:",
 		"write": "(?<![\\w.$])([a-z_]\\w*)((?:\\.[A-Za-z_]\\w*|\\[[^\\]\\[]*\\])+)\\s*([-+*/%|&^]?=|<<=|>>=)(?!=)",
+		"read": "(?<![\\w.$])([a-z_]\\w*)((?:\\.[A-Za-z_]\\w*|\\[[^\\]\\[]*\\])+)",
 		"chain_part": "\\.([A-Za-z_]\\w*)|\\[\\s*\"(\\w+)\"\\s*\\]|\\[[^\\]]*\\]",
 		"outside": "\\b(?:state|sim_state)\\b(?:\\.\\w+|\\[[^\\]]+\\])+\\s*(?:[-+*/%|&^]?=)(?!=)",
-		"typed": "(?:\\bvar\\s+|[(,]\\s*)([A-Za-z_]\\w*)\\s*:\\s*([A-Z]\\w*)\\b",
-		"newed": "\\bvar\\s+([A-Za-z_]\\w*)\\s*(?::\\s*\\w+\\s*)?:?=\\s*([A-Z]\\w*)\\.new\\s*\\(",
+		"typed": "(?:\\bvar\\s+|[(,]\\s*)([A-Za-z_]\\w*)\\s*:\\s*([A-Z]\\w*(?:\\.[A-Z]\\w*)?)\\b",
+		"newed": "\\bvar\\s+([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.]+\\s*)?:?=\\s*([A-Z]\\w*(?:\\.[A-Z]\\w*)?)\\.new\\s*\\(",
 		"extends": "^extends\\s+(?:([A-Za-z_]\\w*)|\"(res://[^\"]+\\.gd)\")",
 		"filevar": "^(?:@\\w+(?:\\([^)]*\\))?\\s+)*(?:static\\s+)?var\\s+([A-Za-z_]\\w*)",
 		"ok": "#@ok\\s+([\\w, ]+)",
+		"hint": "#@calls\\s+(.+)",
 		"branch": "\\b(?:if|elif|for|while|and|or)\\b|&&|\\|\\|",
 	}
 	for k in pats:
@@ -119,19 +135,30 @@ func _init() -> void:
 
 ## Scan a project folder (the one holding project.godot). Returns the report Dictionary.
 func scan(project_dir: String, options: Dictionary = {}) -> Dictionary:
-	cfg = DEFAULTS.duplicate(true)
-	cfg.merge(options, true)
 	root_dir = project_dir.rstrip("/\\")
+	cfg = DEFAULTS.duplicate(true)
+	cfg.merge(_willow_cfg(), true)
+	cfg.merge(options, true)
 	files.clear()
 	funcs.clear()
 	by_class.clear()
+	by_base.clear()
 	flags.clear()
 	var t0 := Time.get_ticks_msec()
 	var paths: Array = []
 	_collect(root_dir, "", paths)
 	paths.sort()
+	autoloads = _read_autoloads(paths)
 	for rel in paths:
 		_read_file(rel)
+	var seen_base := {}
+	for rel in paths:
+		var b: String = rel.get_file().get_basename()
+		seen_base[b] = seen_base.get(b, 0) + 1
+		by_base[b] = rel
+	for b in seen_base:
+		if seen_base[b] > 1:
+			by_base.erase(b)
 	_resolve_calls()
 	var hot := _reach(cfg.roots)
 	var frame_roots: Array = []
@@ -153,12 +180,68 @@ func scan(project_dir: String, options: Dictionary = {}) -> Dictionary:
 	_rank()
 	var graph := _graph(frame_roots)
 	stats = {"files": files.size(), "functions": funcs.size(), "sim_functions": funcs.values().filter(func(f): return f.sim).size(),
-		"per_tick_functions": hot.size(), "flags": flags.size(), "ms": Time.get_ticks_msec() - t0}
+		"per_tick_functions": hot.size(), "flags": flags.size(), "autoloads": autoloads.size(), "hinted_calls": stats_hints,
+		"ms": Time.get_ticks_msec() - t0}
 	return {"willow_scan": VERSION, "project": root_dir, "created": Time.get_datetime_string_from_system(false, true),
 		"roots": cfg.roots, "stats": stats, "flags": flags, "graph": graph}
 
 
 # --- reading -----------------------------------------------------------------
+
+## The [scan] section of willow.cfg next to project.godot, if there is one.
+func _willow_cfg() -> Dictionary:
+	var out := {}
+	var cf := ConfigFile.new()
+	if cf.load(root_dir.path_join("willow.cfg")) != OK or not cf.has_section("scan"):
+		return out
+	for k in cf.get_section_keys("scan"):
+		if DEFAULTS.has(k):
+			out[k] = cf.get_value("scan", k)
+	return out
+
+
+## Autoloads from project.godot: name -> the rel path of its script (a scene's root script for a .tscn).
+func _read_autoloads(paths: Array) -> Dictionary:
+	var out := {}
+	var text := FileAccess.get_file_as_string(root_dir.path_join("project.godot"))
+	var in_section := false
+	for line in text.split("\n"):
+		var l := line.strip_edges()
+		if l.begins_with("["):
+			in_section = l == "[autoload]"
+			continue
+		if not in_section or not "=" in l:
+			continue
+		var name := l.get_slice("=", 0).strip_edges()
+		var path := l.get_slice("=", 1).strip_edges().trim_prefix("\"").trim_suffix("\"").trim_prefix("*")
+		if path.begins_with("uid://"):  # Godot 4.4+ keeps a script's uid in a .gd.uid file next to it
+			var uid := path
+			path = ""
+			for rel in paths:
+				if FileAccess.get_file_as_string(root_dir.path_join(rel + ".uid")).strip_edges() == uid:
+					path = rel
+					break
+		if path.ends_with(".tscn"):
+			path = _scene_script(path)
+		if path.ends_with(".gd"):
+			out[name] = path.trim_prefix("res://")
+	return out
+
+
+func _scene_script(scene: String) -> String:
+	var text := FileAccess.get_file_as_string(root_dir.path_join(scene.trim_prefix("res://")))
+	var ext := {}
+	var re := RegEx.create_from_string("\\[ext_resource[^\\]]*type=\"Script\"[^\\]]*path=\"(res://[^\"]+)\"[^\\]]*id=\"([^\"]+)\"")
+	for m in re.search_all(text):
+		ext[m.get_string(2)] = m.get_string(1)
+	# the root node is the first [node] with no parent; its script line follows it
+	var root := text.find("[node ")
+	if root < 0:
+		return ""
+	var next := text.find("[node ", root + 1)
+	var block := text.substr(root, next - root if next > 0 else -1)
+	var sm := RegEx.create_from_string("script\\s*=\\s*ExtResource\\(\"([^\"]+)\"\\)").search(block)
+	return ext.get(sm.get_string(1), "") if sm else ""
 
 func _collect(dir: String, rel: String, out: Array) -> void:
 	var d := DirAccess.open(dir.path_join(rel) if rel != "" else dir)
@@ -211,8 +294,16 @@ func _read_file(rel: String) -> void:
 		cont[k] = 1 if depth > 0 else 0
 		depth = maxi(depth + _bracket_delta(code[k]), 0)
 	info.cont = cont
+	var inner := ""        # the inner class (`class Foo:`) the current line is in, if any
+	var inner_ind := -1
 	while i < n:
 		var c: String = code[i]
+		if inner != "" and cont[i] == 0 and c.strip_edges() != "" and _indent(raw[i]) <= inner_ind:
+			inner = ""
+		var cm: RegExMatch = _re.inner_class.search(c.strip_edges())
+		if cm and cont[i] == 0 and inner == "":
+			inner = cm.get_string(1)
+			inner_ind = _indent(raw[i])
 		var m: RegExMatch = _re.class_name.search(c)
 		if m:
 			info.cls = m.get_string(1)
@@ -247,10 +338,13 @@ func _read_file(rel: String) -> void:
 					end = j
 				j += 1
 			var name: String = m.get_string(3)
-			var fid := "%s:%s" % [rel, name]
-			if funcs.has(fid):  # same name in an inner class: keep both
+			# a function of an inner class is "file:Inner.name", so its id doesn't move when lines are added above it
+			var qname := name if inner == "" or ind <= inner_ind else "%s.%s" % [inner, name]
+			var fid := "%s:%s" % [rel, qname]
+			if funcs.has(fid):  # the same name twice in one class (rare): keep both
 				fid += ":%d" % (i + 1)
-			funcs[fid] = {"id": fid, "file": rel, "name": name, "line": i + 1, "end": end + 1, "indent": ind,
+			funcs[fid] = {"id": fid, "file": rel, "name": name, "qname": qname, "cls": inner if qname != name else "",
+				"line": i + 1, "end": end + 1, "indent": ind,
 				"params": m.get_string(4), "static": m.get_string(2) != "", "calls": {}, "callers": {}}
 			info.funcs.append(fid)
 		i += 1
@@ -332,6 +426,8 @@ func _type_file(info: Dictionary, tname: String) -> String:
 		return tname.trim_prefix("res://")
 	if by_class.has(tname):
 		return by_class[tname]
+	if autoloads.has(tname):
+		return autoloads[tname]
 	return info.aliases.get(tname, "")
 
 
@@ -349,40 +445,84 @@ func _resolve_calls() -> void:
 	var by_name_in_file := {}
 	for fid in funcs:
 		var f: Dictionary = funcs[fid]
-		by_name_in_file["%s:%s" % [f.file, f.name]] = fid
+		by_name_in_file["%s:%s" % [f.file, f.qname]] = fid
+	stats_hints = 0
 	for fid in funcs:
 		var f: Dictionary = funcs[fid]
 		var info: Dictionary = files[f.file]
-		for k in range(f.line, f.end):  # skip the func line itself
+		var inner_prefix: String = f.cls + "." if f.cls != "" else ""
+		for k in range(f.line - 2, f.end):  # from the line above the func, for #@calls hints
+			if k < 0:
+				continue
+			var hm: RegExMatch = _re.hint.search(info.comment[k])
+			if hm:
+				for target in hm.get_string(1).replace(",", " ").split(" ", false):
+					var htid := _hint_target(info, by_name_in_file, target)
+					if htid != "" and htid != fid and not f.calls.has(htid):
+						f.calls[htid] = k + 1
+						stats_hints += 1
+			if k < f.line:  # the func line and the one above it hold no calls of this function
+				continue
 			var c: String = info.code[k]
 			for m in _re.qcall.search_all(c):
 				var target: String = m.get_string(1)
 				var meth: String = m.get_string(2)
 				var tfile := ""
+				var tid := ""
 				if target == "self":
 					tfile = f.file
 				elif target == "super":
 					tfile = _type_file(info, info.base) if info.base != "" else ""
 				else:
 					tfile = _type_file(info, target)
-					if tfile == "" and info.types.has(target):
-						tfile = _type_file(info, info.types[target])
+					var tname: String = info.types.get(target, "")
+					if tfile == "" and "." in tname:  # Outer.Inner: an inner class of another script
+						var ofile := _type_file(info, tname.get_slice(".", 0))
+						tid = by_name_in_file.get("%s:%s.%s" % [ofile, tname.get_slice(".", 1), meth], "")
+					elif tfile == "" and tname != "":
+						tfile = _type_file(info, tname)
+						if tfile == "":  # an inner class of this file: `var b := Box.new()` then `b.open()`
+							tid = by_name_in_file.get("%s:%s.%s" % [f.file, tname, meth], "")
 				if tfile != "":
-					var tid: String = _find_method(by_name_in_file, tfile, meth)
-					if tid != "" and not f.calls.has(tid):
-						f.calls[tid] = k + 1  # first line that calls it
+					tid = _find_method(by_name_in_file, tfile, meth)
+				if tid != "" and not f.calls.has(tid):
+					f.calls[tid] = k + 1  # first line that calls it
 			for m in _re.bcall.search_all(c):
 				var tid2 := ""
 				if m.get_string(1) == "super":  # super(): the parent's version of this function
 					if info.base != "":
 						tid2 = _find_method(by_name_in_file, _type_file(info, info.base), f.name)
 				else:
-					tid2 = _find_method(by_name_in_file, f.file, m.get_string(1))
+					if inner_prefix != "":  # inside an inner class, its own functions come first
+						tid2 = by_name_in_file.get("%s:%s%s" % [f.file, inner_prefix, m.get_string(1)], "")
+					if tid2 == "":
+						tid2 = _find_method(by_name_in_file, f.file, m.get_string(1))
 				if tid2 != "" and tid2 != fid and not f.calls.has(tid2):
 					f.calls[tid2] = k + 1
 	for fid in funcs:
 		for tid in funcs[fid].calls:
 			funcs[tid].callers[fid] = true
+
+
+## A #@calls target: Class.func, Autoload.func, alias.func, path.gd:func, res://path.gd:func or file.func.
+func _hint_target(info: Dictionary, by_name_in_file: Dictionary, target: String) -> String:
+	target = target.strip_edges().trim_suffix("()")
+	var file := ""
+	var meth := ""
+	if ".gd:" in target:
+		file = target.get_slice(".gd:", 0).trim_prefix("res://") + ".gd"
+		meth = target.get_slice(".gd:", 1)
+	elif "." in target:
+		var head := target.get_slice(".", 0)
+		meth = target.substr(head.length() + 1)
+		file = _type_file(info, head)
+		if file == "":
+			file = by_base.get(head, "")
+	else:
+		return _find_method(by_name_in_file, info.rel, target)
+	if file == "" or not files.has(file):
+		return ""
+	return _find_method(by_name_in_file, file, meth)
 
 
 func _reach(roots: Array) -> Dictionary:
@@ -440,7 +580,7 @@ func _silenced(info: Dictionary, line_idx: int, kind: String, f: Dictionary = {}
 func _add(kind: String, sev: int, f: Dictionary, file: String, line: int, end: int, detail: String, reason: String, key: String = "", amount: int = 0) -> void:
 	var info: Dictionary = KIND_INFO[kind]
 	flags.append({
-		"id": "%s|%s|%s|%s" % [kind, file, f.get("name", ""), key if key != "" else detail], "amount": amount,
+		"id": "%s|%s|%s|%s" % [kind, file, f.get("qname", f.get("name", "")), key if key != "" else detail], "amount": amount,
 		"kind": kind, "group": info.group, "title": info.title, "severity": sev,
 		"file": file, "line": line, "end": end, "func": f.get("name", ""), "fid": f.get("id", ""),
 		"heat": int(f.get("heat", 1)), "callers": f.get("callers", {}).size(),
@@ -535,7 +675,7 @@ func _lint_constdata(f: Dictionary, info: Dictionary) -> void:
 	var data_params := []
 	for p in str(f.params).split(","):
 		var nm := p.strip_edges().get_slice(":", 0).get_slice("=", 0).strip_edges()
-		if nm in ["c", "chars", "stage", "base_stage", "cfg", "ch", "cdata", "char_data", "stage_data", "mv", "hb", "fc", "nc", "bc", "cv"]:
+		if nm in cfg.data_params:
 			data_params.append(nm)
 	if data_params.is_empty():
 		return
@@ -845,9 +985,26 @@ func _graph(frame_roots: Array) -> Dictionary:
 	var edges := {}
 	for fid in funcs:
 		var f: Dictionary = funcs[fid]
-		nodes[fid] = {"f": f.file, "n": f.name, "l": f.line, "e": f.end, "h": f.heat, "cc": int(f.get("complexity", 1))}
+		nodes[fid] = {"f": f.file, "n": f.qname, "l": f.line, "e": f.end, "h": f.heat, "cc": int(f.get("complexity", 1))}
 		if not f.calls.is_empty():
 			edges[fid] = f.calls.duplicate()
+	# State keys: "w" lists the keys a sim function writes, "r" the keys any function reads, out of the keys the sim
+	# writes. The report viewer's "What breaks?" uses them to find readers of what a function changes.
+	var written := {}
+	for fid in funcs:
+		if funcs[fid].sim:
+			var w := _keys_of(funcs[fid], true)
+			if not w.is_empty():
+				nodes[fid]["w"] = w
+				for key in w:
+					written[key] = true
+	for fid in funcs:
+		var r: Array = []
+		for key in _keys_of(funcs[fid], false):
+			if written.has(key):
+				r.append(key)
+		if not r.is_empty():
+			nodes[fid]["r"] = r
 	var root_ids: Array = []
 	for r in cfg.roots:
 		var s := str(r)
@@ -861,6 +1018,43 @@ func _graph(frame_roots: Array) -> Dictionary:
 		if funcs.has("%s:%s" % [file, meth]):
 			root_ids.append("%s:%s" % [file, meth])
 	return {"nodes": nodes, "edges": edges, "root_ids": root_ids, "frame_ids": frame_roots}
+
+
+# The state keys a function writes (writes=true) or reads, by the last key of each chain (p.vx, s.players[i].hp, d["x"]).
+# A read is a chain that isn't the left side of a plain "=", ending before a method call (p.moves.has(m) reads moves).
+func _keys_of(f: Dictionary, writes: bool) -> Array:
+	var info: Dictionary = files[f.file]
+	var keys := {}
+	for k in range(f.line, f.end):
+		var c: String = info.code[k]
+		var t := c.strip_edges()
+		if t.begins_with("func ") or t.begins_with("static func "):
+			continue
+		if writes:
+			if t.begins_with("var ") or t.begins_with("const "):
+				continue
+			for m in _re.write.search_all(c):
+				if m.get_string(1) != "self":
+					var key := _last_key(_raw(info, k, m, 2))
+					if key != "":
+						keys[key] = true
+			continue
+		for m in _re.read.search_all(c):
+			var rest := c.substr(m.get_end()).strip_edges(true, false)
+			if rest.begins_with("=") and not rest.begins_with("=="):
+				continue
+			var parts: Array = []
+			for pm in _re.chain_part.search_all(_raw(info, k, m, 2)):
+				parts.append(pm.get_string(1) if pm.get_string(1) != "" else pm.get_string(2))
+			if rest.begins_with("("):
+				parts.pop_back()
+			for i in range(parts.size() - 1, -1, -1):
+				if parts[i] != "":
+					keys[parts[i]] = true
+					break
+	var out := keys.keys()
+	out.sort()
+	return out
 
 
 # Ranking: severity x heat (every tick > every frame > other) x dependents. Determinism risks first on ties.

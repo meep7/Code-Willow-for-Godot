@@ -24,6 +24,9 @@ var graph_view: Control
 var code_box: HSplitContainer
 var view_button: CheckButton
 var overhead: Label
+var _last_line := 0
+var _board_key := 0       # hash of the board's layout when it was last built
+var _board_ui := {"info": {}, "buttons": {}}
 
 func _ready() -> void:
 	var root := VBoxContainer.new()
@@ -169,6 +172,9 @@ func _process(_delta: float) -> void:
 		return
 	var lines := buf.slice(0, end).get_string_from_utf8().split("\n")
 	buf = buf.slice(end + 1)
+	if lines[-1].hash() == _last_line:
+		return  # nothing changed since the last snapshot
+	_last_line = lines[-1].hash()
 	var msg = JSON.parse_string(lines[-1])  # only the newest snapshot matters
 	if msg is Dictionary and msg.has("arrows") and msg.has("planes"):
 		data = msg
@@ -191,10 +197,10 @@ func _color(a: Dictionary) -> Color:
 	var share: float = a.max_usec / 16667.0
 	return Color("6bd58b") if share < 0.1 else Color("ffd24a") if share < 0.4 else Color("ff6b6b")
 
+## The board's layout changes only when a screen, an action or a button appears, so it is rebuilt only then;
+## every other snapshot (twice a second while the game runs) just updates the numbers in place. Rebuilding every
+## time made the board flicker and dropped a click that landed while it was being rebuilt.
 func _draw_board() -> void:
-	for c in board.get_children():
-		board.remove_child(c)
-		c.queue_free()
 	var names: Array = data.planes.keys()
 	for a in data.arrows.values():
 		if not a.from in names:
@@ -203,6 +209,25 @@ func _draw_board() -> void:
 	names.sort_custom(func(x, y): return depth.get(x, 99) < depth.get(y, 99))
 	if names.size() > 1 and not data.arrows.values().any(func(a): return a.from == "start"):
 		names.erase("start")
+	var layout := []
+	for p in names:
+		layout.append([p, data.planes.get(p, {}).has("frames"), data.planes.get(p, {}).get("options", [])])
+	for id in data.arrows:
+		layout.append([id, data.arrows[id].from, data.arrows[id].to])
+	var key := hash([layout, data.plane, not before.is_empty()])
+	if key != _board_key:
+		_board_key = key
+		_build_board(names, depth)
+	_fill_board(depth)
+	xray.show_data(data, names, depth)
+	_show_details()
+
+
+func _build_board(names: Array, depth: Dictionary) -> void:
+	for c in board.get_children():
+		board.remove_child(c)
+		c.queue_free()
+	_board_ui = {"info": {}, "buttons": {}}
 	for p in names:
 		var panel := PanelContainer.new()
 		panel.custom_minimum_size.x = 260
@@ -214,13 +239,9 @@ func _draw_board() -> void:
 		title.add_theme_font_size_override("font_size", 22)
 		col.add_child(title)
 		if data.planes.has(p):
-			var s: Dictionary = data.planes[p]
 			var info := Label.new()
-			info.text = "avg frame %.1f ms, worst %.1f ms\nslow frames: %d" % [s.total_usec / maxf(s.frames, 1) / 1000.0, s.max_usec / 1000.0, s.over_budget]
-			var old: Dictionary = before.get("planes", {}).get(p, {})
-			if old.get("frames", 0) > 0 and s.frames > 0:
-				info.text += "\nbefore: avg %.1f ms, worst %.1f ms" % [old.total_usec / old.frames / 1000.0, old.max_usec / 1000.0]
 			col.add_child(info)
+			_board_ui.info[p] = info
 		var keys := VBoxContainer.new()
 		keys.visible = open_keys.get(p, false)
 		var key_count := 0
@@ -229,15 +250,10 @@ func _draw_board() -> void:
 			if a.from != p:
 				continue
 			var b := Button.new()
-			var shape := "●"
-			if a.to != "":
-				shape = "▲" if depth.get(a.to, 99) < depth.get(a.from, 99) else "▼" if depth.get(a.to, 99) == depth.get(a.from, 99) + 1 else "◆"
-			b.text = "%s %s%s  x%d" % [shape, a.get("label", id), ("  > " + a.to) if a.to != "" else "", a.count]
-			b.text += _change(id, a)
-			b.add_theme_color_override("font_color", _color(a))
 			b.pressed.connect(func():
 				selected = id
 				_show_details())
+			_board_ui.buttons[id] = b
 			if str(a.get("label", "")).begins_with("key "):
 				keys.add_child(b)
 				key_count += 1
@@ -257,8 +273,24 @@ func _draw_board() -> void:
 				open_keys[p] = keys.visible)
 			col.add_child(fold)
 		col.add_child(keys)
-	xray.show_data(data, names, depth)
-	_show_details()
+
+
+func _fill_board(depth: Dictionary) -> void:
+	for p in _board_ui.info:
+		var s: Dictionary = data.planes[p]
+		var t := "avg frame %.1f ms, worst %.1f ms\nslow frames: %d" % [s.get("total_usec", 0) / maxf(s.get("frames", 0), 1) / 1000.0, s.get("max_usec", 0) / 1000.0, s.get("over_budget", 0)]
+		var old: Dictionary = before.get("planes", {}).get(p, {})
+		if old.get("frames", 0) > 0 and s.get("frames", 0) > 0:
+			t += "\nbefore: avg %.1f ms, worst %.1f ms" % [old.total_usec / old.frames / 1000.0, old.max_usec / 1000.0]
+		_board_ui.info[p].text = t
+	for id in _board_ui.buttons:
+		var a: Dictionary = data.arrows[id]
+		var b: Button = _board_ui.buttons[id]
+		var shape := "●"
+		if a.to != "":
+			shape = "▲" if depth.get(a.to, 99) < depth.get(a.from, 99) else "▼" if depth.get(a.to, 99) == depth.get(a.from, 99) + 1 else "◆"
+		b.text = "%s %s%s  x%d" % [shape, a.get("label", id), ("  > " + a.to) if a.to != "" else "", a.count] + _change(id, a)
+		b.add_theme_color_override("font_color", _color(a))
 
 func _save_before() -> void:
 	before = data.duplicate(true)

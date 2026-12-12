@@ -36,6 +36,15 @@ func _init() -> void:
 	_check("marks code called from _input as every frame", int(g.nodes["scripts/sim/base_ai.gd:think"].h) == 2)
 	_check("marks unused code as other", int(g.nodes["scripts/sim/sim.gd:not_called"].h) == 1)
 
+	_check("follows a call to an autoload", _edge(g, "scripts/ui/view.gd:_on_button", "scripts/events.gd:fire"))
+	_check("follows #@calls hints", _edge(g, "scripts/ui/view.gd:_later", "scripts/ui/view.gd:_on_button") and _edge(g, "scripts/ui/view.gd:_later", "scripts/sim/helper.gd:open"))
+	_check("names an inner class's function Class.name", g.nodes.has("scripts/sim/helper.gd:Box.open") and g.nodes.has("scripts/sim/helper.gd:open"))
+	_check("follows a call on an inner-class variable", _edge(g, "scripts/sim/helper.gd:pack", "scripts/sim/helper.gd:Box.open"))
+	_check("inside an inner class, its own functions come first", _edge(g, "scripts/sim/helper.gd:Box.open", "scripts/sim/helper.gd:Box._grow"))
+	var mv: Dictionary = g.nodes["scripts/sim/sim.gd:_move"]
+	_check("lists the state keys a sim function writes and reads", mv.get("w", []) == ["x"] and mv.get("r", []) == ["vx", "x"] and g.nodes["scripts/sim/sim.gd:_float_user"].get("w", []).has("vx"))
+	_check("reads data_params from willow.cfg", _has(flags, "constdata", "_kit_cache") and _has(flags, "constdata", "_cache"))
+
 	var ids := {}
 	for f in flags:
 		ids[f.id] = true

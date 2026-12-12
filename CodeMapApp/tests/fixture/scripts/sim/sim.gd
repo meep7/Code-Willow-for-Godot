@@ -10,6 +10,7 @@ static func step(state: Dictionary, inputs: Array) -> void:
 	for p in state.players:
 		_move(p, inputs)
 	Helper.tidy(state)
+	Helper.pack(state)
 	hits += 1
 	tuned += 1
 	var label := "1.5 is a float in a string"  # 2.5 in a comment
