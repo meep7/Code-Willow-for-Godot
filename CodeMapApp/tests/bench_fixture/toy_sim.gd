@@ -1,5 +1,5 @@
 extends RefCounted
-## A tiny deterministic "game" for tests/bench_test.sh, with three planted faults:
+## A tiny deterministic "game" for tests/bench_test.sh, with three planted faults here and one in the adapter's CPU:
 ##  - `hidden` is left out of the checksum, and it counts uses of the character data, so a second match on the same
 ##    data differs only there (the game's checksum misses it; --hash full catches it).
 ##  - a CPU writes `boost` into the character data, which the sim reads (the driver changes the sim).
