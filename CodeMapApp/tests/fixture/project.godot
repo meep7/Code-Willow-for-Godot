@@ -1,0 +1,6 @@
+[application]
+config/name="fixture"
+
+[autoload]
+
+Events="*res://scripts/events.gd"

@@ -15,6 +15,9 @@ const NAME := "Purgatory"
 const CHAR_DIR := "res://data/characters/%s.json"
 const STAGE_DIR := "res://data/stages/%s.json"
 
+## Player fields the bench's `at` command shows by default.
+const FOCUS_KEYS := ["action", "action_tick", "move", "lg_move", "queued", "form", "grounded", "hitlag", "hitstun", "stocks", "damage", "x", "y"]
+
 var _sim: GDScript
 var _loader: GDScript
 var _inp: GDScript
@@ -44,6 +47,23 @@ func characters() -> Array:
 			if f.ends_with(".json"):
 				out.append(f.get_basename())
 	return out
+
+
+## What's wrong with a setup before it is played ("" when nothing): a misspelt name would otherwise stop the bench
+## with an engine error partway through a hunt.
+func setup_problem(m: Dictionary) -> String:
+	for k in ["p1", "p2"]:
+		if not FileAccess.file_exists(CHAR_DIR % m[k]):
+			return "No character called '%s'. Characters: %s." % [m[k], ", ".join(characters())]
+	if not FileAccess.file_exists(STAGE_DIR % m.stage):
+		var st: Array = []
+		var d := DirAccess.open("res://data/stages")
+		if d:
+			for f in d.get_files():
+				if f.ends_with(".json"):
+					st.append(f.get_basename())
+		return "No stage called '%s'. Stages: %s." % [m.stage, ", ".join(st)]
+	return ""
 
 
 ## setup: {"p1", "p2", "stage", "stocks" (-1 = the stage's own)}. `share` reuses another ctx's character
@@ -103,6 +123,83 @@ func random_input(rng: RandomNumberGenerator, _player: int) -> int:
 	if rng.randi_range(0, 3) == 0:
 		v |= [I.ATK_UP, I.ATK_DOWN, I.ATK_LEFT, I.ATK_RIGHT][rng.randi_range(0, 3)]
 	return v
+
+
+## A player driven by the game's own CPU (scripts/ai/simple_ai.gd), or null if the game has none.
+## CPU matches reach what random keys rarely do: kills, stock losses and form changes.
+func cpu(seed_v: int, skill: float) -> Object:
+	if not ResourceLoader.exists("res://scripts/ai/simple_ai.gd"):
+		return null
+	var s: GDScript = load("res://scripts/ai/simple_ai.gd")
+	return s.new(seed_v, skill)
+
+
+func cpu_input(drv: Object, ctx: Dictionary, me: int) -> int:
+	return int(drv.think(ctx.state, me, ctx.chars, ctx.stage))
+
+
+## Readable names for enum fields in `at` output.
+func value_name(key: String, v: Variant) -> Variant:
+	if key == "action":
+		var names: Array = _sim.Act.keys()
+		return names[int(v)] if int(v) >= 0 and int(v) < names.size() else v
+	if key == "form":
+		return ["neutral", "hellish", "heavenly"][int(v)] if int(v) >= 0 and int(v) < 3 else v
+	return v
+
+
+## The move each player is doing right now ("" when none), for move coverage.
+## Any action can carry a move (throws run while holding), and every action change clears it.
+func moves_now(ctx: Dictionary) -> Array:
+	var out: Array = []
+	for p in ctx.state.players:
+		out.append(str(p.move))
+	return out
+
+
+## Every move a character has, in any form.
+func move_names(ctx: Dictionary, i: int) -> Array:
+	var c: Dictionary = ctx.chars[i]
+	var names: Dictionary = {}
+	for m in c.get("moves", {}):
+		names[m] = true
+	for f in c.get("forms", {}).values():
+		if f is Dictionary and f.get("moves") is Dictionary:
+			for m in f.moves:
+				names[m] = true
+	return names.keys()
+
+
+## Stocks each player has lost so far.
+func stocks_lost(ctx: Dictionary) -> Array:
+	var out: Array = []
+	for p in ctx.state.players:
+		out.append(int(ctx.stage.get("stocks", 0)) - int(p.stocks))
+	return out
+
+
+## What the bench's `data` command checks, without playing. Rule paths: words are keys, "*" is every key,
+## "[]" after a word is every item of that Array.
+##   decimals: flag any number with a decimal part (the text says why it matters)
+##   required: Dictionaries at `at` (optionally only those whose keys match `when`) must have every key in `keys`
+##   refs:     the name at `at` must be a key of the nearest enclosing `in` Dictionary (null or "" means none)
+## `name` (optional) is what the report calls the place, so rules for a character and its forms read as one.
+func data_rules() -> Dictionary:
+	var hb := {"rect": ["start", "end", "x", "y", "w", "h"], "circle": ["start", "end", "x", "y", "r"], "blade": ["start", "end", "px", "py", "w", "tips"]}
+	var required: Array = []
+	for where in ["moves.*", "forms.*.moves.*"]:
+		required.append({"at": where + ".hitboxes[]", "name": "A hitbox", "keys": ["shape", "damage", "base_kb", "kb_growth", "kx", "ky", "hitstun_div"]})
+		for shape in hb:
+			required.append({"at": where + ".hitboxes[]", "name": "A %s hitbox" % shape, "when": {"shape": shape}, "keys": hb[shape]})
+	for where in ["projectiles.*", "forms.*.projectiles.*"]:
+		required.append({"at": where + ".hit", "name": "A projectile's hit", "keys": ["shape"],
+			"why": "the sim reads the hit's shape when a projectile meets a shield, which crashed on a blocking Clarity"})
+	return {
+		"files": ["res://data/characters/*.json", "res://data/stages/*.json"],
+		"decimals": "DataLoader._intify turns every number into an integer, so the decimal part is lost",
+		"required": required,
+		"refs": [{"at": "moves.*.combo_next", "name": "combo_next", "in": "moves"}, {"at": "forms.*.moves.*.combo_next", "name": "combo_next", "in": "moves"}],
+	}
 
 
 ## Reads one of Purgatory's own replay files (user://replays/*.json): inputs per tick plus its checksums.

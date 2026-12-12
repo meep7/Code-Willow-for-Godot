@@ -7,7 +7,10 @@ const LAST := "user://scan_last.json"
 const BASELINE := "user://scan_baseline.json"
 const HEAT := ["", "other", "every frame", "every sim tick"]
 
+signal scanned(report: Dictionary)
+
 var show_text: Callable  # set by main.gd: shows a flag's details in the shared details pane
+var show_func: Callable  # set by main.gd: puts the flagged function in the middle of the call graph
 var scanner := Scan.new()
 var report := {}
 var shown: Array = []
@@ -16,6 +19,7 @@ var filter: OptionButton
 var summary: Label
 var list: ItemList
 var picker: FileDialog
+var _busy := false
 
 
 func _init() -> void:
@@ -35,7 +39,7 @@ func _init() -> void:
 	go.pressed.connect(_scan)
 	bar.add_child(go)
 	filter = OptionButton.new()
-	for t in ["All flags", "Rollback risks", "Structure", "New since baseline"]:
+	for t in ["All flags", "Rollback risks", "Structure", "New or worse since baseline"]:
 		filter.add_item(t)
 	filter.item_selected.connect(func(_i): _fill())
 	bar.add_child(filter)
@@ -78,9 +82,17 @@ func _scan() -> void:
 	if not FileAccess.file_exists(dir.path_join("project.godot")):
 		summary.text = "No project.godot in that folder."
 		return
-	summary.text = "Scanning..."
-	await get_tree().process_frame
-	report = scanner.scan(dir)
+	if _busy:
+		return
+	_busy = true
+	summary.text = "Scanning %s..." % dir.get_file()
+	# The scan reads every .gd file (a few seconds on a big game), so it runs on its own thread.
+	var worker := Thread.new()
+	worker.start(scanner.scan.bind(dir))
+	while worker.is_alive():
+		await get_tree().process_frame
+	report = worker.wait_to_finish()
+	_busy = false
 	if FileAccess.file_exists(BASELINE):
 		var old = JSON.parse_string(FileAccess.get_file_as_string(BASELINE))
 		if old is Dictionary and str(old.get("project", "")) == report.project:
@@ -91,6 +103,7 @@ func _scan() -> void:
 	if f:
 		f.store_string(JSON.stringify(report))
 	_fill()
+	scanned.emit(report)
 
 
 func _save_baseline() -> void:
@@ -124,9 +137,12 @@ func _fill() -> void:
 	var risks: int = report.flags.filter(func(f): return f.group == "determinism").size()
 	summary.text = "%d flags, %d of them rollback risks. %d files, %d functions, %d run every sim tick. %s" % [
 		report.flags.size(), risks, int(s.get("files", 0)), int(s.get("functions", 0)), int(s.get("per_tick_functions", 0)), str(report.get("created", ""))]
+	if mode == 3 and not report.has("fixed"):
+		summary.text += "  No baseline yet: press Save as baseline, change the code, then Scan."
 	if report.has("fixed"):
 		var newc: int = report.flags.filter(func(f): return f.get("change", "") == "new").size()
-		summary.text += "  Since baseline: %d new, %d fixed." % [newc, report.fixed.size()]
+		var worse: int = report.flags.filter(func(f): return f.get("change", "") == "worse").size()
+		summary.text += "  Since baseline: %d new, %d worse, %d fixed." % [newc, worse, report.fixed.size()]
 
 
 func _pick(i: int) -> void:
@@ -136,5 +152,7 @@ func _pick(i: int) -> void:
 	t += "Why: %s\nFix: %s\nRollback risk: %s\n" % [fl.reason, fl.fix, fl.risk]
 	t += "Silence it (if it's fine): add  #@ok %s  at the end of the line or the func line.\n\n" % fl.kind
 	t += str(fl.get("excerpt", ""))
+	if show_func.is_valid() and str(fl.get("fid", "")) != "":
+		show_func.call(str(fl.fid))
 	if show_text.is_valid():
 		show_text.call(t)

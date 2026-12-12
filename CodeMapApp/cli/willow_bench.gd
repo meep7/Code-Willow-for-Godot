@@ -5,36 +5,66 @@ extends SceneTree
 ##
 ## Commands
 ##   record   make a recording from seeded random inputs      --p1 alex --p2 shrike --stage flat --ticks 3600 --seed 1 [--stocks 999] [--name NAME]
+##            --driver cpu: the game's own CPU plays both sides (--driver mixed: CPU as P1, random keys as P2); --skill 0.8
 ##   import   turn one of the game's own replay files into a recording (and check the replay's own checksums)   --file user://replays/x.json [--name NAME]
 ##   verify   replay recordings and compare every tick's state hash with the one saved: unchanged, or changed at tick N
 ##   check    determinism: replay each recording twice (fresh data, then data the first run already used) and compare tick by tick
 ##   rollback rollback check: every --every ticks, go back --depth ticks, re-simulate with wrong guesses then the real inputs, compare
 ##   bench    time the sim over a recording --runs times; --save NAME keeps the timing, --against NAME compares with a saved one
 ##   hunt     look for crashes: play many seeds and keep only the matches that raise script errors, as recordings
-##            --p1 char2 --p2 alex,clark --stage flat --seeds 1-50 --ticks 7200
+##            --p1 char2 --p2 alex,clark --stage flat,hall --seeds 1-50 --ticks 7200 [--driver cpu] [--stocks N]
+##            Seeds walk through every P1, then every P2; the stage changes every seed. Ends with which moves each character never used.
 ##   suite    verify + check + rollback on every recording: the one command to run before a commit (exit code 1 on any failure)
+##   at       replay one recording up to a tick and show each player's state just before and after it, to see why it broke
+##            NAME --tick 2228 [--keys action,move,form] [--before 3]
+##   data     check the game's data files without playing: keys the sim needs, numbers the loader would cut, and names
+##            that point at moves that don't exist (the rules come from the adapter's data_rules())
 ##   list     show the recordings
-## Options for all: --dir DIR (default user://willow), --adapter FILE (default bench/purgatory_adapter.gd next to this tool),
-##   --out FILE (also write the report as Markdown), recording names after the command (default: all recordings).
+## Options for all:
+##   --dir DIR      where recordings and timings live. Default: res://tests/willow in the game's project, so they can be
+##                  committed with the game and every machine checks the same set; a game can change it in willow.cfg
+##                  ([bench] dir="..."). --scratch is short for --dir user://willow, for throwaway runs.
+##   --hash full    hash the whole state (every key, in a fixed order) instead of the game's own checksum. check and
+##                  rollback then also say when the game's checksum missed a difference. Recordings keep the kind they
+##                  were made with, and verify always uses it.
+##   --adapter FILE (default bench/purgatory_adapter.gd next to this tool)
+##   --out FILE     also write the report as Markdown
+##   --json FILE    also write the results as JSON (for the Willow report viewer and the app)
+##   recording names after the command (default: all recordings).
 ## Recordings are never overwritten: a name that exists gets -2, -3 ... added. Replays never write recordings.
+## A recording made with --driver cpu or mixed is replayed once without the driver before it is saved; if the replay
+## differs, the driver changed the sim (itself a finding) and the recording keeps the replay's hashes.
 
 class ErrLog extends Logger:
 	## Collects script errors raised inside the game's code while the bench runs it (Godot 4.5+ loggers).
+	const MAX := 5000
 	var entries: Array = []
+	var dropped := 0   # errors past MAX, counted but not kept
 	var tick := -1
 	var where := ""
 	var _lock := Mutex.new()
-	func _log_error(function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, _bt: Array[ScriptBacktrace]) -> void:
+	func _log_error(function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, bt: Array[ScriptBacktrace]) -> void:
 		if error_type == ERROR_TYPE_WARNING:
 			return
+		# the script call chain, newest first: "in_end_lag:781 < _resolve_attacks:3890 < step:470"
+		var chain: PackedStringArray = []
+		for b in bt:
+			for i in mini(b.get_frame_count(), 5):
+				chain.append("%s:%d" % [b.get_frame_function(i), b.get_frame_line(i)])
+			if not chain.is_empty():
+				break
 		_lock.lock()
-		if entries.size() < 5000:
-			entries.append({"where": where, "tick": tick, "at": "%s:%d" % [file, line], "func": function, "msg": rationale if rationale != "" else code})
+		if entries.size() < MAX:
+			entries.append({"where": where, "tick": tick, "at": "%s:%d" % [file, line], "func": function, "msg": rationale if rationale != "" else code, "chain": " < ".join(chain)})
+		else:
+			dropped += 1
 		_lock.unlock()
 
 var A                  # the game adapter
 var errlog := ErrLog.new()
-var dir := "user://willow"
+var dir := "res://tests/willow"
+var hash_mode := "game"  # "game": the game's checksum; "full": every key of the state
+var results := {"recordings": {}, "recorded": [], "hunt": {}, "coverage": {}}  # what --json writes
 var opts := {}
 var names: Array = []
 var report := ""
@@ -62,9 +92,22 @@ func _init() -> void:
 		else:
 			names.append(a)
 		i += 1
+	dir = _default_dir()
+	if opts.has("scratch"):
+		dir = "user://willow"
 	dir = opts.get("dir", dir)
+	hash_mode = opts.get("hash", "game")
+	if not hash_mode in ["game", "full"]:
+		printerr("willow bench: --hash is game or full")
+		quit(1)
+		return
 	DirAccess.make_dir_recursive_absolute(_abs(dir.path_join("recordings")))
 	DirAccess.make_dir_recursive_absolute(_abs(dir.path_join("timings")))
+	if dir.begins_with("res://") and not FileAccess.file_exists(_abs(dir.path_join(".gdignore"))):
+		# keeps the editor from importing the recordings and exports from shipping them
+		var gi := FileAccess.open(_abs(dir.path_join(".gdignore")), FileAccess.WRITE)
+		if gi:
+			gi.close()
 	var here: String = get_script().resource_path.get_base_dir()
 	var adapter_path: String = opts.get("adapter", here.get_base_dir().path_join("bench/purgatory_adapter.gd"))
 	var script = load(adapter_path)
@@ -89,15 +132,80 @@ func _init() -> void:
 		"suite": _suite()
 		"hunt": _hunt()
 		"list": _list()
+		"data": _data()
+		"at": _at()
 		_:
 			_usage()
 			failures += 1
+	if errlog.dropped > 0:
+		_out("\n%d more script errors were raised but not kept: the log holds the first %d." % [errlog.dropped, ErrLog.MAX])
 	if opts.has("out"):
 		var f := FileAccess.open(opts.out, FileAccess.WRITE)
 		if f:
 			f.store_string(report)
+	if opts.has("json"):
+		_write_json(cmd)
 	_out("\nRESULT: %s" % ("FAIL (%d)" % failures if failures > 0 else "PASS"))
 	quit(1 if failures > 0 else 0)
+
+
+## Where recordings live when --dir isn't given: willow.cfg's [bench] dir, else res://tests/willow.
+func _default_dir() -> String:
+	var cf := ConfigFile.new()
+	var d := "res://tests/willow"
+	if cf.load("res://willow.cfg") == OK:
+		d = str(cf.get_value("bench", "dir", d))
+	# recordings made before this default moved are still in user://willow: say so once, rather than look empty
+	if not opts.has("dir") and not opts.has("scratch") and d != "user://willow":
+		var here := DirAccess.open(_abs(d.path_join("recordings")))
+		var old := DirAccess.open(ProjectSettings.globalize_path("user://willow/recordings"))
+		if (here == null or here.get_files().is_empty()) and old != null and not old.get_files().is_empty():
+			print("Note: recordings now live in %s (committed with the game). Older ones are in user://willow: use --scratch to read them, or copy them over." % d)
+	return d
+
+
+func _write_json(cmd: String) -> void:
+	var d := {"willow_bench": 1, "command": cmd, "game": A.NAME, "created": Time.get_datetime_string_from_system(false, true),
+		"engine": Engine.get_version_info().string, "dir": dir, "hash": hash_mode, "failures": failures,
+		"dropped_errors": errlog.dropped, "recordings": results.recordings.values(), "recorded": results.recorded,
+		"hunt": results.hunt, "coverage": results.coverage, "data": results.get("data", {})}
+	var f := FileAccess.open(opts.json, FileAccess.WRITE)
+	if f == null:
+		printerr("willow bench: cannot write " + str(opts.json))
+		failures += 1
+		return
+	f.store_string(JSON.stringify(d, "\t"))
+
+
+## The JSON results for one recording, made on first use.
+func _res(name: String) -> Dictionary:
+	if not results.recordings.has(name):
+		results.recordings[name] = {"recording": name}
+	return results.recordings[name]
+
+
+## The state hash this run compares by: the game's checksum, or (--hash full) every key of the state in a fixed order.
+func _hash(ctx: Dictionary, mode: String = "") -> int:
+	if (mode if mode != "" else hash_mode) == "game":
+		return A.checksum(ctx)
+	var hc := HashingContext.new()
+	hc.start(HashingContext.HASH_MD5)
+	hc.update(var_to_bytes(_canon(A.state(ctx))))
+	return hc.finish().decode_s64(0)
+
+
+## A copy of v with every Dictionary turned into its [key, value] pairs sorted by key, so key order can't change the hash.
+func _canon(v: Variant) -> Variant:
+	if v is Dictionary:
+		var keys: Array = v.keys()
+		keys.sort_custom(func(a, b): return str(a) < str(b))
+		var out: Array = []
+		for k in keys:
+			out.append([k, _canon(v[k])])
+		return out
+	if v is Array:
+		return v.map(_canon)
+	return v
 
 
 func _usage() -> void:
@@ -146,11 +254,13 @@ func _load(name: String) -> Dictionary:
 				ins[p].append(int(run[1 + p]))
 	d.inputs = ins
 	d.name = name
+	if not d.has("hash"):
+		d.hash = "game"  # recordings made before --hash existed
 	return d
 
 
 ## Saves a new recording; never replaces an existing file.
-func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: String) -> String:
+func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: String, mode: String = "") -> String:
 	name = name.validate_filename()
 	var final := name
 	var n := 2
@@ -169,11 +279,19 @@ func _save(name: String, setup: Dictionary, inputs: Array, hashes: Array, note: 
 			run.append(int(inputs[p][t]))
 		runs.append(run)
 		t = j
+	# JSON numbers are doubles: a hash past 2^53 would come back changed, and every verify would fail at tick 0.
+	var safe := hashes.map(func(h): return h if absi(int(h)) < (1 << 53) else str(h))
 	var d := {"willow_recording": 1, "game": A.NAME, "name": final, "created": Time.get_datetime_string_from_system(false, true),
-		"setup": setup, "players": inputs.size(), "ticks": ticks, "runs": runs, "hashes": hashes, "note": note}
+		"setup": setup, "players": inputs.size(), "ticks": ticks, "runs": runs, "hashes": safe, "note": note,
+		"hash": mode if mode != "" else hash_mode}
 	var f := FileAccess.open(_abs(_rec_path(final)), FileAccess.WRITE)
+	if f == null:
+		_out("- **Could not save %s**: %s" % [final, error_string(FileAccess.get_open_error())])
+		failures += 1
+		return final
 	f.store_string(JSON.stringify(d))
 	f.close()
+	results.recorded.append({"recording": final, "setup": setup, "ticks": ticks, "note": note})
 	return final
 
 
@@ -197,13 +315,17 @@ func _errors_since(mark: int, label: String) -> String:
 	failures += 1
 	var kinds := {}
 	for e in es:
-		var k: String = "%s (%s)" % [e.msg, e.at]
+		var k: String = "%s (%s%s)" % [e.msg, e.at, ", called from " + e.chain if e.get("chain", "") != "" else ""]
 		if not kinds.has(k):
 			kinds[k] = [0, e.tick]
 		kinds[k][0] += 1
 	var parts: Array = []
+	var listed: Array = []
 	for k in kinds:
 		parts.append("%s, %d times, first at tick %d" % [k, kinds[k][0], kinds[k][1]])
+		listed.append({"error": k, "times": kinds[k][0], "first_tick": kinds[k][1]})
+	if results.recordings.has(label) or _all_names().has(label):
+		_res(label).errors = {"count": es.size(), "kinds": listed}
 	return "- **%s: %d script errors** while running the game's code: %s" % [label, es.size(), "; ".join(parts.slice(0, 4))]
 
 
@@ -215,14 +337,28 @@ func _tick_inputs(inputs: Array, t: int) -> Array:
 
 
 ## Plays a whole recording; returns the hash after every tick.
-func _play(setup: Dictionary, inputs: Array, share: Dictionary = {}) -> Dictionary:
+func _play(setup: Dictionary, inputs: Array, share: Dictionary = {}, mode: String = "") -> Dictionary:
 	var ctx: Dictionary = A.setup(setup, share)
 	var hashes := PackedInt64Array()
 	var ticks: int = inputs[0].size()
 	for t in ticks:
 		_step(ctx, _tick_inputs(inputs, t), t)
-		hashes.append(A.checksum(ctx))
+		hashes.append(_hash(ctx, mode))
 	return {"ctx": ctx, "hashes": hashes}
+
+
+## Check setups before playing any of them, so a misspelt name stops the run at once with a plain message.
+func _bad_setups(setups: Array) -> bool:
+	if not A.has_method("setup_problem"):
+		return false
+	var seen := {}
+	for m in setups:
+		var why: String = A.setup_problem(m)
+		if why != "" and not seen.has(why):
+			seen[why] = true
+			_out("- **Can't play this setup:** " + why)
+			failures += 1
+	return not seen.is_empty()
 
 
 func _record() -> void:
@@ -234,23 +370,26 @@ func _record() -> void:
 		setup.stocks = int(opts.stocks)
 	var ticks := int(opts.get("ticks", "3600"))
 	var seed_v := int(opts.get("seed", "1"))
-	var rng := RandomNumberGenerator.new()
-	rng.seed = seed_v
-	var inputs := [PackedInt64Array(), PackedInt64Array()]
 	var hold := int(opts.get("hold", "6"))  # ticks each random input is held, like a person would
-	var cur := [0, 0]
-	for t in ticks:
-		if t % hold == 0:
-			cur = [A.random_input(rng, 0), A.random_input(rng, 1)]
-		inputs[0].append(cur[0])
-		inputs[1].append(cur[1])
+	var driver: String = opts.get("driver", "random")
+	if _bad_setups([setup]):
+		return
 	var mark: int = errlog.entries.size()
-	var res := _play(setup, inputs)
-	var hashes: Array = Array(res.hashes)
-	var name: String = opts.get("name", "%s_vs_%s_%s_s%d" % [setup.p1, setup.p2, setup.stage, seed_v])
-	var saved := _save(name, setup, inputs, hashes, "random inputs, seed %d, held %d ticks" % [seed_v, hold])
-	_out("Recorded **%s**: %s vs %s on %s, %d ticks%s." % [saved, setup.p1, setup.p2, setup.stage, ticks,
-		", match ended before the last tick (the sim freezes after a win)" if A.finished(res.ctx) else ""])
+	var res := _play_driven(setup, ticks, driver, seed_v, hold)
+	if res.is_empty():
+		return
+	var tag := "" if driver == "random" else "_" + driver
+	var name: String = opts.get("name", "%s_vs_%s_%s%s_s%d" % [setup.p1, setup.p2, setup.stage, tag, seed_v])
+	var note := "%s inputs, seed %d, held %d ticks" % [driver, seed_v, hold]
+	var clean := _driver_free(setup, res, driver)
+	if clean.differs >= 0:
+		note += "; the driver changed the sim from tick %d, so these are the hashes of a replay without it" % clean.differs
+	var hashes: Array = Array(clean.hashes)
+	var saved := _save(name, setup, res.inputs, hashes, note)
+	_out("Recorded **%s**: %s vs %s on %s, %d ticks%s. Stocks lost: %s." % [saved, setup.p1, setup.p2, setup.stage, hashes.size(),
+		", the match ended there" if A.finished(res.ctx) else "", res.lost])
+	if clean.differs >= 0:
+		_out(_driver_text(saved, clean.differs))
 	var e := _errors_since(mark, saved)
 	if e != "":
 		_out(e)
@@ -258,10 +397,9 @@ func _record() -> void:
 
 func _hunt() -> void:
 	var base: Dictionary = A.default_setup()
-	for k in ["stage"]:
-		if opts.has(k):
-			base[k] = opts[k]
-	base.stocks = int(opts.get("stocks", "999"))
+	var stages: PackedStringArray = str(opts.get("stage", base.stage)).split(",")
+	var driver: String = opts.get("driver", "random")
+	base.stocks = int(opts.get("stocks", "999" if driver == "random" else "-1"))
 	var p1s: PackedStringArray = str(opts.get("p1", base.p1)).split(",")
 	var p2s: PackedStringArray = str(opts.get("p2", base.p2)).split(",")
 	var range_txt: String = opts.get("seeds", "1-20")
@@ -271,29 +409,192 @@ func _hunt() -> void:
 	var hold := int(opts.get("hold", "6"))
 	var found := 0
 	var played := 0
+	var total_ticks := 0
+	var kos := 0
+	var cover := {}
+	var crashes: Array = []
+	var all: Array = []
+	for p in p1s:
+		for q in p2s:
+			for st in stages:
+				var m := base.duplicate()
+				m.p1 = p
+				m.p2 = q
+				m.stage = st
+				all.append(m)
+	if _bad_setups(all):
+		return
+	var t0 := Time.get_ticks_msec()
 	for sd in range(lo, hi + 1):
 		var setup := base.duplicate()
 		setup.p1 = p1s[sd % p1s.size()]
 		setup.p2 = p2s[(sd / p1s.size()) % p2s.size()]
-		var rng := RandomNumberGenerator.new()
-		rng.seed = sd
-		var inputs := [PackedInt64Array(), PackedInt64Array()]
-		var cur := [0, 0]
-		for t in ticks:
-			if t % hold == 0:
-				cur = [A.random_input(rng, 0), A.random_input(rng, 1)]
-			inputs[0].append(cur[0])
-			inputs[1].append(cur[1])
+		setup.stage = stages[(sd + sd / (p1s.size() * p2s.size())) % stages.size()]
 		errlog.where = "seed %d" % sd
 		var mark: int = errlog.entries.size()
-		var res := _play(setup, inputs)
+		var res := _play_driven(setup, ticks, driver, sd, hold, cover)
+		if res.is_empty():
+			return
 		played += 1
+		total_ticks += res.hashes.size()
+		for n in res.lost:
+			kos += int(n)
 		if errlog.entries.size() > mark:
-			var name := _save("hunt_%s_vs_%s_%s_s%d" % [setup.p1, setup.p2, setup.stage, sd], setup, inputs, Array(res.hashes), "hunt: raised script errors, seed %d" % sd)
+			var tag := "" if driver == "random" else "_" + driver
+			var errs: Array = errlog.entries.slice(mark)
+			var clean := _driver_free(setup, res, driver)
+			var note := "hunt (%s): raised script errors, seed %d" % [driver, sd]
+			if clean.differs >= 0:
+				note += "; the driver changed the sim from tick %d, so these are the hashes of a replay without it" % clean.differs
+			var name := _save("hunt_%s_vs_%s_%s%s_s%d" % [setup.p1, setup.p2, setup.stage, tag, sd], setup, res.inputs, Array(clean.hashes), note)
 			found += 1
 			var e := _errors_since(mark, name)
 			_out(e)
-	_out("Hunted %d matches of %d ticks; %d raised script errors and were kept as recordings." % [played, ticks, found])
+			if clean.differs >= 0:
+				_out(_driver_text(name, clean.differs))
+			if driver != "random" and clean.errors == 0:
+				_out("  The errors came from the CPU's own code, so a replay (verify, suite) won't raise them. To see them again: `hunt --driver %s --p1 %s --p2 %s --stage %s --seeds %d-%d`." % [driver, setup.p1, setup.p2, setup.stage, sd, sd])
+			crashes.append({"recording": name, "seed": sd, "setup": setup, "errors": errs.size(), "first_tick": int(errs[0].tick),
+				"first": "%s (%s)" % [errs[0].msg, errs[0].at], "chain": errs[0].chain, "driver_changed_sim_at": clean.differs,
+				"replay_errors": clean.errors,
+				"at": "at %s --tick %d" % [name, int(errs[0].tick)]})
+	_out("Hunted %d matches (%s, %d ticks in all, %d stocks taken) in %.0f s; %d raised script errors and were kept as recordings." % [
+		played, driver, total_ticks, kos, (Time.get_ticks_msec() - t0) / 1000.0, found])
+	results.hunt = {"driver": driver, "seeds": range_txt, "played": played, "ticks": total_ticks, "stocks_taken": kos, "found": found, "crashes": crashes}
+	_out_coverage(cover)
+
+
+## A driven match's hashes are taken while the driver (the game's CPU) runs, and the CPU may write into data the sim
+## reads. Replays never run the driver, so replay the inputs once without it: if that differs, the driver changed the
+## sim, and the recording must keep the replay's hashes or verify would report a change that isn't one.
+## Returns {hashes, differs: first tick that differs or -1, errors: script errors during the replay}.
+func _driver_free(setup: Dictionary, res: Dictionary, driver: String) -> Dictionary:
+	if driver == "random":
+		return {"hashes": res.hashes, "differs": -1, "errors": 0}
+	var mark: int = errlog.entries.size()
+	var where := errlog.where
+	errlog.where = where + " (replay without the driver)"
+	var again := _play(setup, res.inputs)
+	errlog.where = where
+	var errors: int = errlog.entries.size() - mark
+	errlog.entries.resize(mark)  # the driven run already reported its errors; these are a repeat or the driver's doing
+	var first := -1
+	for t in mini(again.hashes.size(), res.hashes.size()):
+		if again.hashes[t] != res.hashes[t]:
+			first = t
+			break
+	return {"hashes": again.hashes if first >= 0 else res.hashes, "differs": first, "errors": errors}
+
+
+func _driver_text(name: String, tick: int) -> String:
+	return "- **%s: the CPU driver changed the sim** from tick %d: replaying the same inputs without it gives different results, so the CPU writes into data the sim reads. The recording keeps the replay's hashes. Run `at %s --tick %d` to see where." % [name, tick, name, tick]
+
+
+## Plays a match tick by tick, choosing inputs as it goes, and stops when the match ends.
+## driver: "random" (seeded keys, each held `hold` ticks), "cpu" (the game's CPU on both sides) or "mixed" (CPU as P1, random P2).
+## Returns {ctx, hashes, inputs, lost}, or {} when the adapter has no CPU.
+func _play_driven(setup: Dictionary, ticks: int, driver: String, sd: int, hold: int, cover: Dictionary = {}) -> Dictionary:
+	var ctx: Dictionary = A.setup(setup)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = sd
+	var cpus: Array = [null, null]
+	if driver != "random":
+		if not A.has_method("cpu") or A.cpu(1, 0.8) == null:
+			_out("This game's adapter has no CPU player, so --driver %s can't run." % driver)
+			failures += 1
+			return {}
+		var skill := float(opts.get("skill", "0.8"))
+		cpus[0] = A.cpu(sd * 2 + 1, skill)
+		if driver == "cpu":
+			cpus[1] = A.cpu(sd * 2 + 2, skill)
+	var ids: Array = [setup.p1, setup.p2]
+	var tracking: bool = A.has_method("moves_now")
+	if tracking:
+		for i in 2:
+			if not cover.has(ids[i]):
+				cover[ids[i]] = {"all": A.move_names(ctx, i), "seen": {}}
+	var inputs := [PackedInt64Array(), PackedInt64Array()]
+	var hashes := PackedInt64Array()
+	var cur := [0, 0]
+	for t in ticks:
+		if A.finished(ctx):
+			break
+		if t % hold == 0:
+			cur = [A.random_input(rng, 0), A.random_input(rng, 1)]
+		var now: Array = cur.duplicate()
+		for i in 2:
+			if cpus[i] != null:
+				errlog.tick = t
+				now[i] = A.cpu_input(cpus[i], ctx, i)
+		inputs[0].append(now[0])
+		inputs[1].append(now[1])
+		_step(ctx, now, t)
+		hashes.append(_hash(ctx))
+		if tracking:
+			var mv: Array = A.moves_now(ctx)
+			for i in 2:
+				if mv[i] != "":
+					cover[ids[i]].seen[mv[i]] = true
+	var lost: Array = A.stocks_lost(ctx) if A.has_method("stocks_lost") else []
+	return {"ctx": ctx, "hashes": hashes, "inputs": inputs, "lost": lost}
+
+
+## Which moves each character never performed: a recording library only proves the moves it uses.
+func _out_coverage(cover: Dictionary) -> void:
+	if cover.is_empty():
+		return
+	var t := "\n| Character | Moves used | Never used |\n|---|---|---|\n"
+	var ids: Array = cover.keys()
+	ids.sort()
+	for id in ids:
+		var all: Array = cover[id].all
+		var never: Array = all.filter(func(m): return not cover[id].seen.has(m))
+		never.sort()
+		t += "| %s | %d of %d | %s |\n" % [id, all.size() - never.size(), all.size(), ", ".join(never) if not never.is_empty() else "none"]
+		results.coverage[id] = {"used": all.size() - never.size(), "total": all.size(), "never": never}
+	_out(t)
+
+
+func _at() -> void:
+	if names.is_empty() or not opts.has("tick"):
+		_out("Give a recording name and --tick N.")
+		failures += 1
+		return
+	var d := _load(names[0])
+	if d.is_empty():
+		return
+	var tick := int(opts.tick)
+	var before := int(opts.get("before", "2"))
+	var keys: Array = str(opts.keys).split(",") if opts.has("keys") else (A.FOCUS_KEYS if "FOCUS_KEYS" in A else [])
+	var ctx: Dictionary = A.setup(d.setup)
+	var t := "## %s around tick %d\n\n" % [d.name, tick]
+	for i in mini(tick + 1, d.inputs[0].size()):
+		if i >= tick - before:
+			t += "Tick %d, inputs %s\n%s" % [i, _inputs_text(d.inputs, i), _players_text(ctx, keys)]
+		var mark: int = errlog.entries.size()
+		_step(ctx, _tick_inputs(d.inputs, i), i)
+		if i >= tick - before:
+			for e in errlog.entries.slice(mark).slice(0, 3):
+				t += "  ERROR during this tick: %s (%s%s)\n" % [e.msg, e.at, ", called from " + e.chain if e.chain != "" else ""]
+	t += "After tick %d\n%s" % [tick, _players_text(ctx, keys)]
+	_out(t)
+
+
+func _players_text(ctx: Dictionary, keys: Array) -> String:
+	var st: Dictionary = A.state(ctx)
+	var t := ""
+	var players: Array = st.get("players", [])
+	for i in players.size():
+		var p: Dictionary = players[i]
+		var parts: PackedStringArray = []
+		for k in (keys if not keys.is_empty() else p.keys()):
+			if p.has(k) and not (p[k] is Dictionary or p[k] is Array):
+				var v = p[k]
+				if A.has_method("value_name"):
+					v = A.value_name(k, v)
+				parts.append("%s=%s" % [k, v])
+		t += "  P%d: %s\n" % [i + 1, ", ".join(parts)]
+	return t
 
 
 func _import() -> void:
@@ -312,7 +613,7 @@ func _import() -> void:
 		if r.checks.has(t) and str(A.checksum(ctx)) != str(r.checks[t]) and bad < 0:
 			bad = t
 		_step(ctx, _tick_inputs(r.inputs, t), t)
-		hashes.append(A.checksum(ctx))
+		hashes.append(_hash(ctx))
 	var name: String = opts.get("name", path.get_file().get_basename())
 	var saved := _save(name, r.setup, [PackedInt64Array(r.inputs[0]), PackedInt64Array(r.inputs[1])], hashes, "imported from " + path.get_file())
 	if bad >= 0:
@@ -352,15 +653,19 @@ func _each(fn: Callable) -> void:
 # --- verify: behaviour changed? -------------------------------------------------
 
 func _verify(d: Dictionary) -> bool:
-	var res := _play(d.setup, d.inputs)
+	var res := _play(d.setup, d.inputs, {}, d.hash)  # always the kind of hash the recording was made with
 	var now: PackedInt64Array = res.hashes
 	var ref: Array = d.hashes
+	var r := _res(d.name)
+	r.ticks = ref.size()
 	for t in mini(now.size(), ref.size()):
 		if now[t] != int(ref[t]):
 			_out("- **%s: behaviour changed** at tick %d of %d (inputs then: %s). Intended? Keep this as the new reference by recording again." % [d.name, t, ref.size(), _inputs_text(d.inputs, t)])
 			failures += 1
+			r.verify = {"ok": false, "tick": t}
 			return false
 	_out("- %s: unchanged, all %d tick hashes match." % [d.name, ref.size()])
+	r.verify = {"ok": true}
 	return true
 
 
@@ -375,36 +680,47 @@ func _check(d: Dictionary) -> bool:
 	var h1 := PackedInt64Array()
 	for t in ticks:
 		_step(c1, _tick_inputs(d.inputs, t), t)
-		h1.append(A.checksum(c1))
+		h1.append(_hash(c1))
 	c2 = A.setup(d.setup, c1)
 	for t in ticks:
 		_step(c2, _tick_inputs(d.inputs, t), t)
-		var h2: int = A.checksum(c2)
+		var h2: int = _hash(c2)
 		if h2 != h1[t]:
 			# rebuild run 1's state at this tick to show which keys differ
 			var c3: Dictionary = A.setup(d.setup)
 			for k in t + 1:
 				_step(c3, _tick_inputs(d.inputs, k), k)
-			_out("- **%s: NOT deterministic**: the second run differs at tick %d (inputs %s). Keys that differ: %s" % [d.name, t, _inputs_text(d.inputs, t), _diff_text(A.state(c3), A.state(c2))])
+			var keys := _diff_text(A.state(c3), A.state(c2))
+			_out("- **%s: NOT deterministic**: the second run differs at tick %d (inputs %s). Keys that differ: %s%s" % [d.name, t, _inputs_text(d.inputs, t), keys, _missed(c3, c2)])
 			failures += 1
+			_res(d.name).check = {"ok": false, "tick": t, "keys": keys, "checksum_missed": hash_mode == "full" and A.checksum(c3) == A.checksum(c2)}
 			return false
 	_out("- %s: deterministic, two runs match on all %d ticks." % [d.name, ticks])
+	_res(d.name).check = {"ok": true}
 	return true
+
+
+## With --hash full: says when the game's own checksum agrees although the state differs, i.e. it doesn't cover those keys.
+func _missed(a: Dictionary, b: Dictionary) -> String:
+	if hash_mode == "full" and A.checksum(a) == A.checksum(b):
+		return ". **The game's own checksum is the same for both, so it doesn't cover these keys**: online play would not notice this desync."
+	return ""
 
 
 # --- rollback -----------------------------------------------------------------------
 
 func _rollback(d: Dictionary) -> bool:
-	var depth := int(opts.get("depth", "8"))
-	var every := int(opts.get("every", "5"))
+	var depth := maxi(int(opts.get("depth", "8")), 1)
+	var every := maxi(int(opts.get("every", "5")), 1)
 	var ticks: int = d.inputs[0].size()
 	var ctx: Dictionary = A.setup(d.setup)
 	var snaps := {}
 	var straight := PackedInt64Array()
 	for t in ticks:
-		snaps[t] = A.snapshot(ctx)  # state at the START of tick t
+		if t % every == 0:  # the checks below roll back to every `every`-th tick, so only those are kept
+			snaps[t] = A.snapshot(ctx)  # state at the START of tick t
 		_step(ctx, _tick_inputs(d.inputs, t), t)
-		straight.append(A.checksum(ctx))
+		straight.append(_hash(ctx))
 	var checked := 0
 	for t in range(depth, ticks, every):
 		var from := t - depth
@@ -420,14 +736,17 @@ func _rollback(d: Dictionary) -> bool:
 		for k in range(from, t + 1):
 			_step(r, _tick_inputs(d.inputs, k), k)
 		checked += 1
-		if A.checksum(r) != straight[t]:
+		if _hash(r) != straight[t]:
 			var c3: Dictionary = A.setup(d.setup)
 			for k in t + 1:
 				_step(c3, _tick_inputs(d.inputs, k), k)
-			_out("- **%s: rollback desync** at tick %d (rolled back %d ticks from tick %d). Keys that differ from the straight run: %s" % [d.name, t, depth, from, _diff_text(A.state(c3), A.state(r))])
+			var keys := _diff_text(A.state(c3), A.state(r))
+			_out("- **%s: rollback desync** at tick %d (rolled back %d ticks from tick %d). Keys that differ from the straight run: %s%s" % [d.name, t, depth, from, keys, _missed(c3, r)])
 			failures += 1
+			_res(d.name).rollback = {"ok": false, "tick": t, "from": from, "keys": keys, "checksum_missed": hash_mode == "full" and A.checksum(c3) == A.checksum(r)}
 			return false
 	_out("- %s: rollback-safe on %d checks (back %d ticks every %d ticks)." % [d.name, checked, depth, every])
+	_res(d.name).rollback = {"ok": true, "checks": checked, "depth": depth, "every": every}
 	return true
 
 
@@ -447,7 +766,7 @@ func _bench(d: Dictionary) -> bool:
 		for t in ticks:
 			A.step(ctx, frames[t])  # (not through _step: this loop is timed)
 		var us := Time.get_ticks_usec() - t0
-		if A.checksum(ctx) != int(d.hashes[-1]):
+		if _hash(ctx, d.hash) != int(d.hashes[-1]):
 			same = false
 		if r > 0:  # the first run warms caches and is not counted
 			per_tick.append(float(us) / ticks)
@@ -457,15 +776,21 @@ func _bench(d: Dictionary) -> bool:
 	var line := "- %s: **%.1f µs per tick** (median of %d runs, ±%.1f), %.2f%% of a 60 fps frame." % [d.name, med, runs, spread, med / 166.67]
 	if not same:
 		line += " Behaviour changed since the recording, so timings are of different work."
-	var timing := {"recording": d.name, "ticks": ticks, "final_hash": int(d.hashes[-1]), "same": same, "samples": per_tick, "median": med,
+	var timing := {"recording": d.name, "ticks": ticks, "final_hash": str(d.hashes[-1]), "same": same, "samples": per_tick, "median": med,
 		"created": Time.get_datetime_string_from_system(false, true), "engine": Engine.get_version_info().string}
+	_res(d.name).bench = {"median_us": med, "spread_us": spread, "runs": runs, "same_behaviour": same}
 	if opts.has("against"):
-		line += " " + _compare(timing, opts.against)
+		var cmp := _compare(timing, opts.against)
+		line += " " + cmp
+		_res(d.name).bench.against = {"name": opts.against, "verdict": cmp}
 	if opts.has("save"):
 		var path := _abs(dir.path_join("timings").path_join("%s__%s.json" % [str(opts.save).validate_filename(), d.name]))
 		var f := FileAccess.open(path, FileAccess.WRITE)
-		f.store_string(JSON.stringify(timing))
-		line += " Saved as '%s'." % opts.save
+		if f == null:
+			line += " Could not save the timing (%s)." % error_string(FileAccess.get_open_error())
+		else:
+			f.store_string(JSON.stringify(timing))
+			line += " Saved as '%s'." % opts.save
 	_out(line)
 	return true
 
@@ -513,6 +838,135 @@ func _suite() -> void:
 		rows += "| %s | %s | %s | %s | %s |\n" % [n, "unchanged" if v else "CHANGED", "ok" if c else "FAIL", "ok" if r else "FAIL", "none" if e == "" else "%d" % (errlog.entries.size() - mark)]
 	report = save_report + "| Recording | Behaviour | Determinism | Rollback | Script errors |\n|---|---|---|---|---|\n" + rows + "\n" + report.substr(save_report.length())
 	print("\n" + rows)
+
+
+# --- data: lint the game's data files ------------------------------------------------
+
+## Checks every data file the adapter names against its rules. A rule's "at" is a path into the file: words are keys,
+## "*" is every key of a Dictionary, and "[]" after a word is every item of that Array, e.g. "moves.*.hitboxes[]".
+## See data_rules() in bench/purgatory_adapter.gd for the rule kinds.
+func _data() -> void:
+	if not A.has_method("data_rules"):
+		_out("This game's adapter has no data_rules(), so there is nothing to check.")
+		failures += 1
+		return
+	var rules: Dictionary = A.data_rules()
+	var found := {}  # rule text -> [places]
+	var files := 0
+	for pattern in rules.get("files", []):
+		var folder: String = str(pattern).get_base_dir()
+		var glob: String = str(pattern).get_file()
+		var d := DirAccess.open(folder)
+		if d == null:
+			continue
+		var list := Array(d.get_files())
+		list.sort()
+		for fname in list:
+			if not fname.match(glob):
+				continue
+			var path := folder.path_join(fname)
+			var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
+			files += 1
+			if not parsed is Dictionary:
+				_add_found(found, "Not a JSON object, so the game can't load it", path, "")
+				continue
+			_data_file(parsed, path.trim_prefix("res://"), rules, found)
+	var r := {"files": files, "problems": []}
+	if found.is_empty():
+		_out("Checked %d data files: no problems found." % files)
+	else:
+		_out("Checked %d data files: %d kinds of problem.\n" % [files, found.size()])
+		for k in found:
+			failures += 1
+			var places: Array = found[k]
+			_out("- **%s** (%d): %s%s" % [k, places.size(), ", ".join(places.slice(0, 8)), " ..." if places.size() > 8 else ""])
+			r.problems.append({"problem": k, "count": places.size(), "places": places})
+	results["data"] = r
+
+
+func _data_file(root: Dictionary, file: String, rules: Dictionary, found: Dictionary) -> void:
+	if rules.has("decimals"):
+		var bad: Array = []
+		_decimals(root, "", bad)
+		for p in bad:
+			_add_found(found, "Number with a decimal part: " + str(rules.decimals), file, p)
+	for rule in rules.get("required", []):
+		for hit in _data_at(root, str(rule.at)):
+			var v = hit[1]
+			if not v is Dictionary:
+				continue
+			var ok := true
+			for k in rule.get("when", {}):
+				if str(v.get(k, "")) != str(rule.when[k]):
+					ok = false
+			if not ok:
+				continue
+			var missing: Array = rule.keys.filter(func(k): return not v.has(k))
+			if not missing.is_empty():
+				_add_found(found, "%s without %s%s" % [rule.get("name", rule.at), ", ".join(missing), (": " + str(rule.why)) if rule.has("why") else ""], file, hit[0])
+	for rule in rules.get("refs", []):
+		for hit in _data_at(root, str(rule.at)):
+			var name = hit[1]
+			if name == null or str(name) == "":
+				continue
+			if not _ref_exists(root, hit[2], str(rule["in"]), str(name)):
+				_add_found(found, "%s names a %s entry that doesn't exist" % [rule.get("name", rule.at), rule["in"]], file, "%s = %s" % [hit[0], name])
+
+
+func _add_found(found: Dictionary, what: String, file: String, where: String) -> void:
+	if not found.has(what):
+		found[what] = []
+	found[what].append(file + (" " + where if where != "" else ""))
+
+
+## [path text, value, the Dictionaries it sits in (outermost first)] for every value a rule path matches.
+func _data_at(root: Variant, path: String) -> Array:
+	var out: Array = []
+	_data_walk(root, path.split(".", false), 0, "", [], out)
+	return out
+
+
+func _data_walk(v: Variant, parts: PackedStringArray, i: int, shown: String, outer: Array, out: Array) -> void:
+	if i == parts.size():
+		out.append([shown, v, outer])
+		return
+	var part := parts[i]
+	var each := part.ends_with("[]")
+	var key := part.trim_suffix("[]")
+	if not v is Dictionary:
+		return
+	var inside: Array = outer + [v]
+	var keys: Array = v.keys() if key == "*" else ([key] if v.has(key) else [])
+	for k in keys:
+		var child = v[k]
+		var here := "%s%s%s" % [shown, "." if shown != "" else "", k]
+		if each:
+			if child is Array:
+				for n in child.size():
+					_data_walk(child[n], parts, i + 1, "%s[%d]" % [here, n], inside, out)
+		else:
+			_data_walk(child, parts, i + 1, here, inside, out)
+
+
+## A name points at an entry of the nearest enclosing `table` (a form's own moves, then the character's).
+func _ref_exists(root: Dictionary, outer: Array, table: String, name: String) -> bool:
+	for n in range(outer.size() - 1, -1, -1):
+		var t = outer[n].get(table)
+		if t is Dictionary and t.has(name):
+			return true
+	var top = root.get(table)
+	return top is Dictionary and top.has(name)
+
+
+func _decimals(v: Variant, path: String, out: Array) -> void:
+	if v is Dictionary:
+		for k in v:
+			_decimals(v[k], "%s%s%s" % [path, "." if path != "" else "", k], out)
+	elif v is Array:
+		for n in v.size():
+			_decimals(v[n], "%s[%d]" % [path, n], out)
+	elif v is float and v != floorf(v):
+		out.append("%s = %s" % [path, v])
 
 
 # --- helpers ----------------------------------------------------------------------
