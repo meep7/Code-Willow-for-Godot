@@ -1038,7 +1038,7 @@ func _tests_path(base: String) -> String:
 
 
 ## Runs res://tests/test_*.gd, each in its own headless Godot, a few at a time. A test passes when it exits 0 and
-## prints no FAIL line and no script error; it times out after --limit seconds. With a baseline (--against), only
+## prints no FAIL line (a "FAILS: N" summary counts when N > 0) and no script error; it times out after --limit seconds. With a baseline (--against), only
 ## changes are reported and only new failures fail the run, so tests that already failed don't hide new ones.
 func _tests(against: String) -> void:
 	var limit := float(opts.get("limit", "180"))
@@ -1153,7 +1153,12 @@ func _test_outcome(text: String, code: int, secs: float) -> Dictionary:
 	var why := ""
 	for line in text.split("\n"):
 		var l := line.strip_edges()
-		if l.begins_with("FAIL") or l.begins_with("SCRIPT ERROR") or l.begins_with("Parse Error") or l.begins_with("ERROR: Failed to load script"):
+		# "FAIL ..." or "FAIL: ..." is one failed check; "FAILS: 0" is a summary that counts them
+		var bad := l.begins_with("FAIL ") or l.begins_with("FAIL:") or l == "FAIL" or l.begins_with("SCRIPT ERROR") \
+			or l.begins_with("Parse Error") or l.begins_with("ERROR: Failed to load script")
+		if (l.begins_with("FAILS:") or l.begins_with("FAILS ")) and l.substr(6).strip_edges().to_int() > 0:
+			bad = true
+		if bad:
 			why = l.substr(0, 200)
 			break
 	if why == "" and code != 0:
