@@ -92,16 +92,17 @@ Recordings and timings go in the game's own `tests/willow/` folder, so you can c
   - When a hunt's errors come from the CPU's own code, a replay won't raise them; the hunt prints the exact command that plays that match again (also saved in the recording and in `--json`), and `--keep` adds it to `hunts.cfg`.
 - `data`: checks the game's data files without playing. The adapter's `data_rules()` lists the files and what to check: keys the sim reads (every hitbox needs its shape and size), numbers with a decimal part that the loader would cut, and `combo_next` names that point at moves that don't exist.
 - `at NAME --tick 2228`: replays a recording up to that tick and shows each player's action, move, form and position for the ticks before and after, plus any error raised in it. Add `--keys a,b,c` to pick the fields.
+- `dump NAME --out FILE`: replays one recording and writes the game's canonical full state after every tick as JSON lines (one JSON object per line, keys sorted at every depth, through the adapter's `dump()`: Purgatory's is `Sim.dump`). Diff two dumps field by field to find the first differing field, not just the first differing checksum.
 
 Options for every command:
 - `--hash full` compares the whole state (every key, in a fixed order) instead of the game's own checksum. When `check` or `rollback` then finds a difference that the game's checksum doesn't, it says so: online play wouldn't notice that desync. Run `suite --hash full` now and then to confirm the checksum covers the state. A recording keeps the kind of hash it was made with, and `verify` always uses that.
 - `--json FILE` writes the results as JSON as well (each recording's verify, check, rollback and errors; hunt crashes with the `at` command and the hunt command to replay them; seeds; game tests; move coverage; data problems).
-- `--out FILE` writes the report as Markdown.
+- `--out FILE` writes the report as Markdown (for `dump`, `--out` is the JSON lines file instead).
 
 Any script error raised during a bench run counts as a failure and is listed with its tick and line. The error log keeps the first 5,000; past that, the report says how many more there were.
 Recordings are never overwritten. Keep a small library covering every character and stage: one recording only proves the moves it happens to use.
 
-`bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions.
+`bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions (`dump(ctx)` returns the canonical full state used by `dump`, such as Purgatory's `Sim.dump`).
 
 ## Report viewer
 

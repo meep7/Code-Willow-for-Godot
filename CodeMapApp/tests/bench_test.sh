@@ -25,6 +25,20 @@ run check plain --hash full > "$OUT/d.txt"
 check "--hash full finds it and names the key" "grep -q 'NOT deterministic' '$OUT/d.txt' && grep -q 'hidden' '$OUT/d.txt'"
 check "--hash full says the game's checksum missed it" "grep -q \"doesn't cover these keys\" '$OUT/d.txt'"
 
+run dump plain --out "$OUT/plain.jsonl" > "$OUT/dump.txt"
+DUMP_LINES=$(wc -l < "$OUT/plain.jsonl" | tr -d ' ')
+DUMP_GOOD=$(grep -cE '^\{"frame":[0-9]+,"hidden":[0-9]+,"x":\[-?[0-9]+,-?[0-9]+\]\}$' "$OUT/plain.jsonl")
+DUMP_FIRST=$(head -n 1 "$OUT/plain.jsonl" | grep -c '^{"frame":1,"hidden":1,')
+DUMP_LAST=$(tail -n 1 "$OUT/plain.jsonl" | grep -c '^{"frame":200,"hidden":200,')
+check "dump writes one canonical state per tick as JSON lines" "[ $DUMP_LINES = 200 ] && [ $DUMP_GOOD = 200 ] && [ $DUMP_FIRST = 1 ] && [ $DUMP_LAST = 1 ]"
+check "dump says how many ticks it wrote" "grep -q 'plain: dumped 200 ticks to' '$OUT/dump.txt'"
+run dump plain > "$OUT/dump_noout.txt"
+check "dump asks for --out FILE" "grep -q -- '--out FILE' '$OUT/dump_noout.txt' && grep -q 'RESULT: FAIL' '$OUT/dump_noout.txt'"
+run dump --out "$OUT/noname.jsonl" > "$OUT/dump_noname.txt"
+check "dump asks for a recording name" "grep -q 'Give a recording name' '$OUT/dump_noname.txt' && grep -q 'RESULT: FAIL' '$OUT/dump_noname.txt'"
+run dump nope --out "$OUT/nope.jsonl" > "$OUT/dump_missing.txt"
+check "dump reports an unknown recording" "grep -q 'nope: not found or unreadable' '$OUT/dump_missing.txt' && grep -q 'RESULT: FAIL' '$OUT/dump_missing.txt'"
+
 run suite --hash full --json "$OUT/s.json" > /dev/null
 check "--json writes the results" "grep -q '\"recording\": \"plain\"' '$OUT/s.json' && grep -q '\"checksum_missed\": true' '$OUT/s.json'"
 

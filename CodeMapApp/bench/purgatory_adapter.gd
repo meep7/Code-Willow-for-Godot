@@ -8,6 +8,7 @@ extends RefCounted
 ##   checksum(ctx)           -> int  (the game's own state hash)
 ##   snapshot(ctx) / restore(ctx, snap)  (what rollback saves and loads)
 ##   state(ctx)              -> Dictionary (for showing which keys differ)
+##   dump(ctx)               -> Variant (canonical full state, for `dump`)
 ##   random_input(rng, i)    -> int  (a plausible input for player i)
 ##   read_replay(path)       -> Dictionary {setup, inputs} from the game's own replay files
 
@@ -105,6 +106,12 @@ func restore(ctx: Dictionary, snap: Variant) -> void:
 
 func state(ctx: Dictionary) -> Dictionary:
 	return ctx.state
+
+
+## Sim.dump: canonical deep copy of the whole state with every Dictionary's keys sorted at all depths, so dumps from
+## two runs can be compared field by field.
+func dump(ctx: Dictionary) -> Variant:
+	return _sim.dump(ctx.state)
 
 
 ## Same mix of keys as Purgatory's own rollback test, so recordings exercise moves, shields, grabs and lanes.
