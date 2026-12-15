@@ -8,6 +8,22 @@ extends RefCounted
 static func checksum(s: Dictionary) -> int:
 	return (s.frame * 31 + s.x[0] * 7 + s.x[1]) & 0x7fffffff
 
+## Canonical deep copy: every Dictionary's keys sorted, arrays in order (like Purgatory's Sim.dump).
+static func dump(s: Dictionary) -> Dictionary:
+	var out: Dictionary = {}
+	var keys: Array = s.keys()
+	keys.sort_custom(func(a, b): return str(a) < str(b))
+	for k in keys:
+		out[k] = _dump_value(s[k])
+	return out
+
+static func _dump_value(v: Variant) -> Variant:
+	if v is Dictionary:
+		return dump(v)
+	if v is Array:
+		return v.map(_dump_value)
+	return v
+
 static func step(s: Dictionary, data: Dictionary, inputs: Array) -> void:
 	s.frame += 1
 	for i in 2:

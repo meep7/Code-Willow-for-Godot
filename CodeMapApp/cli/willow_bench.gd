@@ -30,6 +30,8 @@ extends SceneTree
 ##            --match "test_cpu*" picks some tests.
 ##   at       replay one recording up to a tick and show each player's state just before and after it, to see why it broke
 ##            NAME --tick 2228 [--keys action,move,form] [--before 3]
+##   dump     replay one recording and write the canonical full state after every tick as JSON lines (one JSON object
+##            per line, keys sorted at every depth, through the adapter's dump()): NAME --out FILE
 ##   data     check the game's data files without playing: keys the sim needs, numbers the loader would cut, and names
 ##            that point at moves that don't exist (the rules come from the adapter's data_rules())
 ##   list     show the recordings
@@ -41,7 +43,7 @@ extends SceneTree
 ##                  rollback then also say when the game's checksum missed a difference. Recordings keep the kind they
 ##                  were made with, and verify always uses it.
 ##   --adapter FILE (default bench/purgatory_adapter.gd next to this tool)
-##   --out FILE     also write the report as Markdown
+##   --out FILE     also write the report as Markdown (for dump, --out is where the JSON lines go instead)
 ##   --json FILE    also write the results as JSON (for the Willow report viewer and the app)
 ##   recording names after the command (default: all recordings).
 ## Recordings are never overwritten: a name that exists gets -2, -3 ... added. Replays never write recordings.
@@ -147,6 +149,7 @@ func _init() -> void:
 		"list": _list()
 		"data": _data()
 		"at": _at()
+		"dump": _dump()
 		"seeds": _run_seeds()
 		"accept": _accept()
 		"tests": _tests(opts.get("against", ""))
@@ -155,7 +158,7 @@ func _init() -> void:
 			failures += 1
 	if errlog.dropped > 0:
 		_out("\n%d more script errors were raised but not kept: the log holds the first %d." % [errlog.dropped, ErrLog.MAX])
-	if opts.has("out"):
+	if opts.has("out") and cmd != "dump":  # dump's --out is its JSON lines file, not the Markdown report
 		var f := FileAccess.open(opts.out, FileAccess.WRITE)
 		if f:
 			f.store_string(report)
@@ -226,7 +229,7 @@ func _canon(v: Variant) -> Variant:
 
 
 func _usage() -> void:
-	print("usage: godot --headless --path GAME --script .../willow_bench.gd -- record|import|verify|check|rollback|bench|suite|seeds|accept|tests|hunt|at|data|list [names] [--options]")
+	print("usage: godot --headless --path GAME --script .../willow_bench.gd -- record|import|verify|check|rollback|bench|suite|seeds|accept|tests|hunt|at|dump|data|list [names] [--options]")
 
 
 func _out(t: String) -> void:
@@ -621,6 +624,53 @@ func _at() -> void:
 				t += "  ERROR during this tick: %s (%s%s)\n" % [e.msg, e.at, ", called from " + e.chain if e.chain != "" else ""]
 	t += "After tick %d\n%s" % [tick, _players_text(ctx, keys)]
 	_out(t)
+
+
+## Replays one recording and writes the game's canonical full state after every tick as JSON lines: one JSON object
+## per line, keys sorted at every depth (through the adapter's dump()). Diff two dumps to find the first differing
+## field, not just the first differing checksum.
+func _dump() -> void:
+	if names.is_empty() or not opts.has("out"):
+		_out("Give a recording name and --out FILE, e.g. `dump flat_cpu --out dump.jsonl`.")
+		failures += 1
+		return
+	if names.size() > 1:
+		_out("dump writes one recording at a time; got %d names." % names.size())
+		failures += 1
+		return
+	if not A.has_method("dump"):
+		_out("This game's adapter has no dump(), so there is no canonical state to write.")
+		failures += 1
+		return
+	var d := _load(names[0])
+	if d.is_empty():
+		_out("- %s: not found or unreadable" % names[0])
+		failures += 1
+		return
+	if _bad_setups([d.setup]):
+		return
+	var out_path := _abs(str(opts.out))
+	var parent := out_path.get_base_dir()
+	if parent != "":
+		DirAccess.make_dir_recursive_absolute(parent)
+	var f := FileAccess.open(out_path, FileAccess.WRITE)
+	if f == null:
+		_out("- **Could not write %s**: %s" % [opts.out, error_string(FileAccess.get_open_error())])
+		failures += 1
+		return
+	errlog.where = d.name
+	var mark: int = errlog.entries.size()
+	var ctx: Dictionary = A.setup(d.setup)
+	var ticks: int = d.inputs[0].size()
+	for t in ticks:
+		_step(ctx, _tick_inputs(d.inputs, t), t)
+		f.store_line(JSON.stringify(A.dump(ctx), "", true, true))
+	f.close()
+	_out("- %s: dumped %d ticks to %s." % [d.name, ticks, opts.out])
+	_res(d.name).dump = {"out": str(opts.out), "ticks": ticks}
+	var e := _errors_since(mark, d.name)
+	if e != "":
+		_out(e)
 
 
 func _players_text(ctx: Dictionary, keys: Array) -> String:

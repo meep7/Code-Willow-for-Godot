@@ -48,6 +48,9 @@ func restore(ctx: Dictionary, snap: Variant) -> void:
 func state(ctx: Dictionary) -> Dictionary:
 	return {"players": [], "frame": ctx.state.frame, "x": ctx.state.x, "hidden": ctx.state.hidden}
 
+func dump(ctx: Dictionary) -> Variant:
+	return Sim.dump(ctx.state)
+
 func random_input(rng: RandomNumberGenerator, _player: int) -> int:
 	return rng.randi_range(0, 3)
 
