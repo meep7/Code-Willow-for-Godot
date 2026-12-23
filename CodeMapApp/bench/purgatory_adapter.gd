@@ -225,3 +225,113 @@ func read_replay(path: String) -> Dictionary:
 		checks[int(k)] = str(parsed.checks[k])
 	return {"setup": {"p1": str(parsed.p1), "p2": str(parsed.p2), "stage": str(parsed.get("stage", "flat")), "stocks": int(parsed.get("stocks", -1))},
 		"inputs": [a, b], "checks": checks, "created": str(parsed.get("created", "")), "note": str(parsed.get("note", ""))}
+
+
+# --- look: pictures of recordings (willow look) -------------------------------------------------------------------
+# The runner (cli/willow_look.gd) stays generic: these hooks are the only place that knows how Purgatory shows a match.
+
+const LOOK_TICK_RATE := 60   # sim ticks per second: checkpoint rules in seconds are turned into ticks with this
+
+
+## Files and folders whose change can change a picture. The game state itself is covered separately (by the
+## recording's own hash at the checkpoint), so together they say when an approved picture is still current.
+func look_inputs() -> Dictionary:
+	return {"include": ["res://scripts", "res://scenes", "res://art", "res://data", "res://project.godot"],
+		"exclude": ["res://scripts/arcade", "res://data/types"]}
+
+
+## Events this tick, for checkpoint rules ("on": [...]). `memo` is the runner's per-recording scratch Dictionary.
+## hit: a player was just hit (hitstun starts); ko: a stock was lost; form: a player changed form.
+func look_events(ctx: Dictionary, memo: Dictionary) -> Array:
+	var out: Array = []
+	var ps: Array = ctx.state.players
+	for i in ps.size():
+		var p: Dictionary = ps[i]
+		var key := "p%d" % i
+		var now := [int(p.get("hitstun", 0)) > 0, int(p.get("stocks", 0)), int(p.get("form", 0))]
+		if memo.has(key):
+			var was: Array = memo[key]
+			if now[0] and not was[0]:
+				out.append("hit")
+			if now[1] < was[1]:
+				out.append("ko")
+			if now[2] != was[2]:
+				out.append("form")
+		memo[key] = now
+	return out
+
+
+## Opens the game's own replay viewer on a recording. Returns the scene (already in the tree) or null.
+## The recording is written as one of the game's replay files, so the picture is exactly what a player watching
+## that replay would see.
+func look_open(tree: SceneTree, rec: Dictionary) -> Node:
+	var s: Dictionary = rec.setup
+	var replay := {"version": 1, "p1": str(s.p1), "p2": str(s.p2), "stage": str(s.stage), "stocks": int(s.get("stocks", -1)),
+		"created": str(rec.get("created", "")), "winner": -1, "ticks": int(rec.get("ticks", 0)), "note": "willow look",
+		"runs": rec.runs, "checks": {}}
+	var path := "user://willow_look_replay_%d.json" % OS.get_process_id()   # one per process: jobs run side by side
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return null
+	f.store_string(JSON.stringify(replay))
+	f.close()
+	var gs: GDScript = load("res://scripts/game_session.gd")   # static settings the game scene reads in _ready
+	if gs == null:
+		return null
+	gs.training = false
+	gs.battle_sim = false
+	gs.replay_path = path
+	var packed: PackedScene = load("res://scenes/game.tscn")
+	var scene := packed.instantiate()
+	tree.root.add_child(scene)
+	return scene
+
+
+## The sim tick the scene is showing.
+func look_tick(scene: Node) -> int:
+	return int(scene.peer_a.current_frame)
+
+
+## Runs the sim alone (no drawing, no views) up to tick `t`, then holds it there. Forward from where it is when it
+## can; the game's own _seek restarts the match (and rebuilds the views), so that is only for going back.
+func look_seek(scene: Node, t: int) -> void:
+	if t < int(scene.peer_a.current_frame):
+		scene._seek(t)
+	else:
+		while int(scene.peer_a.current_frame) < t and int(scene.peer_a.current_frame) < scene.play.length():
+			scene._play_tick()
+	# a fresh look from here, as the game's own _start gives one: the camera jumps to its target instead of easing from
+	# wherever an earlier checkpoint left it, and the input history starts empty. Every picture then depends only on its
+	# own stretch of the replay, not on which other checkpoints were drawn before it.
+	scene.cam_snap = true
+	scene.cam_snap_view = true
+	scene.hist = [[], []]
+	scene.paused = true
+
+
+## Puts a game state the runner made itself (snapshot() of a ctx at tick `t`) straight into a freshly opened scene:
+## no re-simulating. The rollback object is told every input before `t` is settled, so it carries on from there.
+func look_jump(scene: Node, snap: Variant, t: int) -> void:
+	var rb = scene.peer_a
+	rb.state = (snap as Dictionary).duplicate(true)
+	rb.current_frame = t
+	rb.saved_states.clear()
+	for p in rb.num_players:
+		rb.confirmed[p] = {}
+		rb.used[p] = {}
+		rb.confirmed_upto[p] = t - 1
+	scene.cam_snap = true
+	scene.cam_snap_view = true
+	scene.paused = true
+
+
+## Lets the replay play on (one tick per frame) or holds it.
+func look_play(scene: Node, on: bool) -> void:
+	scene.paused = not on
+	scene.sim_speed = 1
+
+
+func look_close(scene: Node) -> void:
+	if is_instance_valid(scene):
+		scene.get_parent().remove_child(scene)
+		scene.free()
