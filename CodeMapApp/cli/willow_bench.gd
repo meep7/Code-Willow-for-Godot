@@ -31,7 +31,7 @@ extends SceneTree
 ##   at       replay one recording up to a tick and show each player's state just before and after it, to see why it broke
 ##            NAME --tick 2228 [--keys action,move,form] [--before 3]
 ##   dump     replay one recording and write the canonical full state after every tick as JSON lines (one JSON object
-##            per line, keys sorted at every depth, through the adapter's dump()): NAME --out FILE
+##            per line, keys sorted at every depth, through the adapter's dump()): NAME --out FILE [--from T] [--to T]
 ##   data     check the game's data files without playing: keys the sim needs, numbers the loader would cut, and names
 ##            that point at moves that don't exist (the rules come from the adapter's data_rules())
 ##   list     show the recordings
@@ -662,12 +662,19 @@ func _dump() -> void:
 	var mark: int = errlog.entries.size()
 	var ctx: Dictionary = A.setup(d.setup)
 	var ticks: int = d.inputs[0].size()
-	for t in ticks:
+	# --from / --to: write only those ticks (the replay still runs from the start; writing is what costs)
+	var from: int = clampi(int(opts.get("from", 0)), 0, ticks)
+	var to: int = clampi(int(opts.get("to", ticks - 1)), from, maxi(ticks - 1, 0))
+	for t in mini(ticks, to + 1):
 		_step(ctx, _tick_inputs(d.inputs, t), t)
-		f.store_line(JSON.stringify(A.dump(ctx), "", true, true))
+		if t >= from:
+			f.store_line(JSON.stringify(A.dump(ctx), "", true, true))
 	f.close()
-	_out("- %s: dumped %d ticks to %s." % [d.name, ticks, opts.out])
-	_res(d.name).dump = {"out": str(opts.out), "ticks": ticks}
+	if from == 0 and to == ticks - 1:
+		_out("- %s: dumped %d ticks to %s." % [d.name, ticks, opts.out])
+	else:
+		_out("- %s: dumped ticks %d to %d to %s." % [d.name, from, to, opts.out])
+	_res(d.name).dump = {"out": str(opts.out), "ticks": ticks, "from": from, "to": to}
 	var e := _errors_since(mark, d.name)
 	if e != "":
 		_out(e)

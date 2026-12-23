@@ -104,6 +104,18 @@ Recordings are never overwritten. Keep a small library covering every character 
 
 `bench/purgatory_adapter.gd` is the only Purgatory-specific file. Another game needs its own adapter with the same functions (`dump(ctx)` returns the canonical full state used by `dump`, such as Purgatory's `Sim.dump`).
 
+## Why (the cause of each change)
+
+`cli/willow_why.py` (Python 3, standard library only; in Purgatory: `willow why [--base REF]`) explains what a branch changed in the recordings, with proof:
+
+1. **Impact:** from the branch's diff against its merge base (uncommitted changes included), which recordings each changed file can change: a character's data only reaches recordings with that character, a stage's only those on it, code the scan finds reachable from the sim's per-tick root reaches all, and drawing, CPU, menu and test files reach none. Only those recordings are replayed.
+2. **Proof by undoing:** in a scratch copy of the branch (a git worktree, removed afterwards), it puts back the base version of one changed file at a time, then of one hunk at a time in the file that mattered (halving when there are many), and replays the recording. The hunk whose undoing makes the recording match is the cause. The other changed recordings are replayed once with that hunk undone, so each cause is found once. If the impact map was wrong, it widens to every changed file before giving up.
+3. **For each cause:** file and line, the function it's in (or the functions that use a changed constant), the data keys and values it changes, the commit it came from, the recordings it explains and their ticks, the first values that differ (from a `dump --from --to` window), the sim functions that write them (from the scan), whether a stock was lost differently within 10 s, and a line to paste into the pull request.
+4. **No effect:** data changes that none of the recordings they can reach responded to, once the proven causes are undone: a move no recording uses, or dead data.
+5. **Unexplained** (exit code 1): a change no single file or hunk on the branch explains, or one that undoing every change doesn't fix.
+
+Output: `why.md` and `why.json` in `--out`. A run on Purgatory with two causes in 17 recordings takes about a minute (14 bench runs), most of it the first replay of the 17. `tests/why_test.sh` checks it on the toy game.
+
 ## Report viewer
 
 `viewer/index.html` is one self-contained page. Open it in a browser and pick or drop the files: `scan.json` from `willow_scan.gd --json`, and any bench file from `--json` (a suite, a hunt, `data`). It reads them in the browser and uploads nothing, and it never reads the game's code, only what the files hold.
