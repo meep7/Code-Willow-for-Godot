@@ -116,6 +116,18 @@ Recordings are never overwritten. Keep a small library covering every character 
 
 Output: `why.md` and `why.json` in `--out`. A run on Purgatory with two causes in 17 recordings takes about a minute (14 bench runs), most of it the first replay of the 17. `tests/why_test.sh` checks it on the toy game.
 
+## Look (pictures of recordings)
+
+`cli/willow_look.gd` draws checkpoint frames of the bench's recordings through the game's own replay viewer, compares them with approved pictures, and writes a report page. In Purgatory: `willow look` (the wrapper starts it under a virtual screen with software OpenGL when there is no screen, one Godot process per recording, several at a time).
+
+- **Checkpoints:** the start, every few seconds, a few ticks after game events (hit, KO, form change), and named ticks; capped per recording. Set in the game's `tests/willow/look.json`, per set of recordings and per recording (`overrides`, matched by name).
+- **Fast:** the sim runs alone to `warmup_ticks` before each checkpoint and its state is put straight into a fresh scene, which then plays the last stretch without drawing (`RenderingServer.render_loop_enabled = false`) so the camera and animations settle. Only the checkpoint's frames are drawn. A checkpoint whose game state and drawing files (the adapter's `look_inputs()`) are unchanged since its picture was approved is not drawn at all.
+- **Compare:** a picture has changed when `min_pixels` or more pixels differ by more than `pixel_step`, or more than `changed_share` of them; `mask` rectangles are ignored. A picture that looks changed is drawn again (`confirm` times); if a redraw matches, the view is reported as unsteady instead.
+- **Approve:** `willow look --accept NAME|all --reason TEXT` copies the last run's pictures to `tests/willow/look/<recording>/<tick>.png` and records their fingerprints in `index.json`.
+- **Profiles:** `quick` (640×360, no anti-aliasing) for every pull request, `review` (1280×720, anti-aliasing) for a full look; add your own. `--profile`, `--only GLOB`, `--every-s`, `--on`, `--at`, `--max`, `--all` (draw even unchanged ones), `--plan` (list checkpoints without drawing) change one run.
+- **Adapter hooks:** `look_inputs()`, `look_events(ctx, memo)`, `look_open(tree, rec)`, `look_jump(scene, snap, tick)` (or `look_seek`), `look_tick`, `look_play`, `look_close`, and `LOOK_TICK_RATE`. A game without them can't be drawn yet.
+- **Make views repeatable:** anything drawn from the wall clock (`Time.get_ticks_msec()`), the engine's shader `TIME` or a global frame counter looks different every run. Drive it from the view's own clock instead (seconds since the view was made), as Purgatory's stage and flames do.
+
 ## Report viewer
 
 `viewer/index.html` is one self-contained page. Open it in a browser and pick or drop the files: `scan.json` from `willow_scan.gd --json`, and any bench file from `--json` (a suite, a hunt, `data`). It reads them in the browser and uploads nothing, and it never reads the game's code, only what the files hold.
